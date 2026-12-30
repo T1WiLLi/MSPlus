@@ -71,7 +71,7 @@ impl App {
         warning: Option<String>,
     ) -> Self {
         ui::install_style(&cc.egui_ctx);
-        let (desktop, desktop_warning) = Desktop::new(&cc.egui_ctx, &icon);
+        let (desktop, desktop_warning) = Desktop::new(cc, &icon);
         let (commands, outcomes) = ddc::worker(options.dry_run);
         let (usb_request, usb_reply) = usb::worker();
         let folder = settings_path

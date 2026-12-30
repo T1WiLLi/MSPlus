@@ -23,7 +23,8 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    pub fn new(ctx: &egui::Context, icon: &egui::IconData) -> (Self, Option<String>) {
+    pub fn new(cc: &eframe::CreationContext<'_>, icon: &egui::IconData) -> (Self, Option<String>) {
+        let ctx = &cc.egui_ctx;
         let (events_tx, events) = mpsc::channel();
         #[cfg(any(windows, target_os = "macos"))]
         let (tray, warning) = match create_tray(ctx, icon, &events_tx) {
@@ -36,7 +37,7 @@ impl Desktop {
             None
         };
         #[cfg(windows)]
-        let hotkeys_running = windows_hotkeys(ctx.clone(), events_tx);
+        let hotkeys_running = windows_events(cc, events_tx);
         #[cfg(target_os = "macos")]
         let (_hotkeys, warning) = match mac_hotkeys(ctx, events_tx) {
             Ok(manager) => (Some(manager), warning),
@@ -124,23 +125,39 @@ fn create_tray(
 }
 
 #[cfg(windows)]
-fn windows_hotkeys(
-    ctx: egui::Context,
+fn windows_events(
+    cc: &eframe::CreationContext<'_>,
     events: Sender<Action>,
 ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
+    let hwnd = cc
+        .window_handle()
+        .ok()
+        .and_then(|handle| match handle.as_raw() {
+            RawWindowHandle::Win32(window) => Some(window.hwnd.get()),
+            _ => None,
+        });
     let running = Arc::new(AtomicBool::new(true));
     let keep_running = running.clone();
+    let ctx = cc.egui_ctx.clone();
     thread::spawn(move || {
         let mut previous = None;
+        let mut next_hidden_frame = Instant::now();
         while keep_running.load(Ordering::Relaxed) {
+            if Instant::now() >= next_hidden_frame {
+                if let Some(hwnd) = hwnd {
+                    crate::platform::wake_hidden_window(hwnd);
+                }
+                next_hidden_frame = Instant::now() + Duration::from_millis(250);
+            }
             let pressed = crate::platform::pressed_hotkey();
             if let Some(side) = pressed.filter(|_| pressed != previous) {
                 if events.send(Action::Switch(side)).is_err() {

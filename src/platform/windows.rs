@@ -12,6 +12,7 @@ use windows_sys::Win32::{
     UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_CONTROL, VK_LMENU, VK_LWIN, VK_RMENU, VK_RWIN, VK_SHIFT,
     },
+    UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, PostMessageW, WM_PAINT},
 };
 use winreg::{
     enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
@@ -354,6 +355,17 @@ pub fn pressed_hotkey() -> Option<Computer> {
         (true, false) => Some(Computer::Laptop),
         (false, true) => Some(Computer::Pc),
         _ => None,
+    }
+}
+
+pub fn wake_hidden_window(handle: isize) {
+    let window = handle as _;
+    // Winit's normal redraw request may be suppressed for hidden Windows windows.
+    // Keep the UI event pump active for USB polling, tray actions, and activation.
+    unsafe {
+        if IsWindowVisible(window) == 0 || IsIconic(window) != 0 {
+            PostMessageW(window, WM_PAINT, 0, 0);
+        }
     }
 }
 
