@@ -1,0 +1,4 @@
+# Preserve the byte-for-byte script hashes listed in README-CLAUDE.md.
+/MonitorSwitcher.ps1 -text
+/Startup.ps1 -text
+"Start MonitorSwitcher.vbs" -text
