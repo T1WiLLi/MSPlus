@@ -25,7 +25,7 @@ impl Default for Settings {
             laptop_name: "Laptop (DisplayPort)".into(),
             pc_name: "PC (HDMI)".into(),
             this_computer: None,
-            web_photos: false,
+            web_photos: true,
             monitors: BTreeMap::new(),
             follow_usb: false,
             usb_ids: Vec::new(),
@@ -127,7 +127,7 @@ fn import_legacy(bytes: &[u8], host: &str) -> Result<Settings, String> {
     if let Some(name) = legacy.pc_name {
         settings.pc_name = name;
     }
-    settings.web_photos = legacy.web_photos.unwrap_or(false);
+    settings.web_photos = legacy.web_photos.unwrap_or(settings.web_photos);
     for monitor in legacy
         .monitors
         .into_iter()
