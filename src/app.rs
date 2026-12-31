@@ -71,9 +71,9 @@ impl App {
         warning: Option<String>,
     ) -> Self {
         ui::install_style(&cc.egui_ctx);
-        let (desktop, desktop_warning) = Desktop::new(cc, &icon);
-        let (commands, outcomes) = ddc::worker(options.dry_run);
-        let (usb_request, usb_reply) = usb::worker();
+        let (desktop, desktop_warning) = Desktop::new(cc, &icon, &activate);
+        let (commands, outcomes) = ddc::worker(options.dry_run, desktop.worker_wake());
+        let (usb_request, usb_reply) = usb::worker(desktop.worker_wake());
         let folder = settings_path
             .parent()
             .expect("settings path must have a parent");
@@ -82,7 +82,8 @@ impl App {
             .as_deref()
             .and_then(|legacy| legacy.parent())
             .map(|folder| folder.join("images"));
-        let (photo_request, photo_reply) = photos::worker(folder.join("images"), legacy_photos);
+        let (photo_request, photo_reply) =
+            photos::worker(folder.join("images"), legacy_photos, desktop.worker_wake());
         let now = Instant::now();
         let startup = !options.dry_run && platform::startup_enabled();
         let mut app = Self {
@@ -494,6 +495,11 @@ impl App {
             });
         }
         let reachable = self.screens.len();
+        let unanswered = self
+            .screens
+            .iter()
+            .filter(|screen| screen.monitor.current.is_err())
+            .count();
         self.screens.extend(old.into_iter().map(|screen| Screen {
             reachable: false,
             ..screen
@@ -501,7 +507,17 @@ impl App {
         self.screens
             .sort_by_key(|screen| (screen.monitor.x, screen.monitor.id.clone()));
         if manual {
-            self.status = format!("{reachable} monitor(s) detected");
+            self.status = if reachable == 0 {
+                "This computer sees no external monitor.".into()
+            } else if unanswered != 0 {
+                format!("{unanswered} monitor(s) do not answer. Check that DDC/CI is enabled.")
+            } else if reset {
+                "Monitors detected and settings refreshed.".into()
+            } else if self.settings.follow_usb {
+                "Ready. The monitors follow the USB switch.".into()
+            } else {
+                "Ready".into()
+            };
         } else if !hands_off.is_empty() {
             self.status = format!("Hands-off detected · {}", hands_off.join(", "));
         }
@@ -613,7 +629,11 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.tick(ctx, Instant::now());
         ui::show(self, ctx);
-        ctx.request_repaint_after(Duration::from_millis(if self.busy { 80 } else { 250 }));
+        let mut next = (!self.busy).then_some(self.next_scan);
+        if !self.usb_pending && (self.usb.learning() || !self.settings.usb_ids.is_empty()) {
+            next = Some(next.map_or(self.next_usb, |scan| scan.min(self.next_usb)));
+        }
+        self.desktop.set_deadline(next);
     }
 }
 

@@ -126,15 +126,17 @@ fn run() -> Result<(), String> {
     let icon = icon_data();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 660.0])
-            .with_min_inner_size([560.0, 450.0])
+            .with_inner_size([664.0, 514.0])
+            .with_min_inner_size([560.0, 400.0])
+            .with_maximize_button(false)
             .with_icon(icon.clone()),
+        centered: true,
         ..Default::default()
     };
     let title = if options.dry_run {
-        "MSPlus (dry run)"
+        "Monitor Input Switcher (dry run)"
     } else {
-        "MSPlus"
+        "Monitor Input Switcher"
     };
     eframe::run_native(
         title,

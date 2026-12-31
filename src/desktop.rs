@@ -3,6 +3,7 @@ use eframe::egui;
 #[cfg(any(windows, target_os = "macos"))]
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::{self, Receiver};
+use std::{path::Path, time::Instant};
 
 #[derive(Clone, Copy)]
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
@@ -14,6 +15,9 @@ pub enum Action {
 
 pub struct Desktop {
     pub events: Receiver<Action>,
+    wake: Wake,
+    #[cfg(windows)]
+    deadline: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
     #[cfg(any(windows, target_os = "macos"))]
     tray: Option<tray_icon::TrayIcon>,
     #[cfg(target_os = "macos")]
@@ -22,30 +26,75 @@ pub struct Desktop {
     hotkeys_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+#[derive(Clone)]
+struct Wake {
+    context: egui::Context,
+    #[cfg(windows)]
+    hwnd: Option<isize>,
+}
+
+impl Wake {
+    fn now(&self) {
+        #[cfg(windows)]
+        if let Some(hwnd) = self.hwnd {
+            crate::platform::wake_hidden_window(hwnd);
+        }
+        self.context.request_repaint();
+    }
+}
+
 impl Desktop {
-    pub fn new(cc: &eframe::CreationContext<'_>, icon: &egui::IconData) -> (Self, Option<String>) {
-        let ctx = &cc.egui_ctx;
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        icon: &egui::IconData,
+        activate: &Path,
+    ) -> (Self, Option<String>) {
+        #[cfg(windows)]
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let wake = Wake {
+            context: cc.egui_ctx.clone(),
+            #[cfg(windows)]
+            hwnd: cc
+                .window_handle()
+                .ok()
+                .and_then(|handle| match handle.as_raw() {
+                    RawWindowHandle::Win32(window) => Some(window.hwnd.get()),
+                    _ => None,
+                }),
+        };
         let (events_tx, events) = mpsc::channel();
         #[cfg(any(windows, target_os = "macos"))]
-        let (tray, warning) = match create_tray(ctx, icon, &events_tx) {
+        let (tray, warning) = match create_tray(&wake, icon, &events_tx) {
             Ok(tray) => (Some(tray), None),
             Err(err) => (None, Some(format!("System tray unavailable: {err}"))),
         };
         #[cfg(not(any(windows, target_os = "macos")))]
         let warning = {
-            let _ = (ctx, icon, events_tx);
+            let _ = (icon, events_tx);
             None
         };
+        #[cfg(not(windows))]
+        let _ = activate;
         #[cfg(windows)]
-        let hotkeys_running = windows_events(cc, events_tx);
+        let deadline = std::sync::Arc::new(std::sync::Mutex::new(None));
+        #[cfg(windows)]
+        let hotkeys_running = windows_events(
+            wake.clone(),
+            events_tx,
+            activate.to_owned(),
+            deadline.clone(),
+        );
         #[cfg(target_os = "macos")]
-        let (_hotkeys, warning) = match mac_hotkeys(ctx, events_tx) {
+        let (_hotkeys, warning) = match mac_hotkeys(&wake.context, events_tx) {
             Ok(manager) => (Some(manager), warning),
             Err(err) => (None, Some(format!("Global shortcuts unavailable: {err}"))),
         };
         (
             Self {
                 events,
+                wake,
+                #[cfg(windows)]
+                deadline,
                 #[cfg(any(windows, target_os = "macos"))]
                 tray,
                 #[cfg(target_os = "macos")]
@@ -55,6 +104,23 @@ impl Desktop {
             },
             warning,
         )
+    }
+
+    pub fn worker_wake(&self) -> impl Fn() + Send + 'static {
+        let wake = self.wake.clone();
+        move || wake.now()
+    }
+
+    pub fn set_deadline(&self, deadline: Option<Instant>) {
+        #[cfg(windows)]
+        if let Ok(mut scheduled) = self.deadline.lock() {
+            *scheduled = deadline;
+        }
+        if let Some(deadline) = deadline {
+            self.wake
+                .context
+                .request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+        }
     }
 
     pub fn has_tray(&self) -> bool {
@@ -67,7 +133,7 @@ impl Desktop {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn create_tray(
-    ctx: &egui::Context,
+    wake: &Wake,
     icon: &egui::IconData,
     events: &Sender<Action>,
 ) -> Result<tray_icon::TrayIcon, String> {
@@ -98,14 +164,14 @@ fn create_tray(
         .with_menu_on_left_click(cfg!(target_os = "macos"))
         .build()
         .map_err(|err| err.to_string())?;
-    let (context, tx) = (ctx.clone(), events.clone());
+    let (opener, tx) = (wake.clone(), events.clone());
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if let Some((_, action)) = actions.iter().find(|(id, _)| id == &event.id) {
             let _ = tx.send(*action);
-            context.request_repaint();
+            opener.now();
         }
     }));
-    let (context, tx) = (ctx.clone(), events.clone());
+    let (opener, tx) = (wake.clone(), events.clone());
     TrayIconEvent::set_event_handler(Some(move |event| {
         if cfg!(windows)
             && matches!(
@@ -118,7 +184,7 @@ fn create_tray(
             )
         {
             let _ = tx.send(Action::Open);
-            context.request_repaint();
+            opener.now();
         }
     }));
     Ok(tray)
@@ -126,10 +192,11 @@ fn create_tray(
 
 #[cfg(windows)]
 fn windows_events(
-    cc: &eframe::CreationContext<'_>,
+    wake: Wake,
     events: Sender<Action>,
+    activate: std::path::PathBuf,
+    deadline: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
 ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{
         sync::{
             atomic::{AtomicBool, Ordering},
@@ -138,35 +205,36 @@ fn windows_events(
         thread,
         time::{Duration, Instant},
     };
-    let hwnd = cc
-        .window_handle()
-        .ok()
-        .and_then(|handle| match handle.as_raw() {
-            RawWindowHandle::Win32(window) => Some(window.hwnd.get()),
-            _ => None,
-        });
     let running = Arc::new(AtomicBool::new(true));
     let keep_running = running.clone();
-    let ctx = cc.egui_ctx.clone();
     thread::spawn(move || {
         let mut previous = None;
-        let mut next_hidden_frame = Instant::now();
+        let mut next_activation = Instant::now();
         while keep_running.load(Ordering::Relaxed) {
-            if Instant::now() >= next_hidden_frame {
-                if let Some(hwnd) = hwnd {
-                    crate::platform::wake_hidden_window(hwnd);
+            let now = Instant::now();
+            if let Ok(mut scheduled) = deadline.lock() {
+                if scheduled.is_some_and(|due| now >= due) {
+                    *scheduled = None;
+                    if let Some(hwnd) = wake.hwnd {
+                        crate::platform::wake_hidden_window(hwnd);
+                    }
                 }
-                next_hidden_frame = Instant::now() + Duration::from_millis(250);
+            }
+            if now >= next_activation {
+                if activate.is_file() {
+                    wake.now();
+                }
+                next_activation = now + Duration::from_millis(250);
             }
             let pressed = crate::platform::pressed_hotkey();
             if let Some(side) = pressed.filter(|_| pressed != previous) {
                 if events.send(Action::Switch(side)).is_err() {
                     break;
                 }
-                ctx.request_repaint();
+                wake.now();
             }
             previous = pressed;
-            thread::sleep(Duration::from_millis(16));
+            thread::sleep(Duration::from_millis(25));
         }
     });
     running

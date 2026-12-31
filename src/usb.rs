@@ -8,7 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn worker() -> (Sender<()>, Receiver<Result<UsbDevices, String>>) {
+pub fn worker(
+    wake: impl Fn() + Send + 'static,
+) -> (Sender<()>, Receiver<Result<UsbDevices, String>>) {
     let (request, requests) = mpsc::channel();
     let (reply, replies) = mpsc::channel();
     thread::spawn(move || {
@@ -16,6 +18,7 @@ pub fn worker() -> (Sender<()>, Receiver<Result<UsbDevices, String>>) {
             if reply.send(platform::usb_devices()).is_err() {
                 break;
             }
+            wake();
         }
     });
     (request, replies)

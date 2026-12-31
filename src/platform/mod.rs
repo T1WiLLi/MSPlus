@@ -24,7 +24,7 @@ pub type Devices = Vec<Box<dyn Device>>;
 pub type UsbDevices = BTreeSet<String>;
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn monitors() -> Result<Devices, String> {
+pub fn monitors(_: bool) -> Result<Devices, String> {
     Ok(Vec::new())
 }
 

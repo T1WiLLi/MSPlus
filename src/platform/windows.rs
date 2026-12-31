@@ -1,6 +1,8 @@
 use super::{Device, Devices, UsbDevices};
 use crate::model::{capabilities_inputs, Computer, Monitor};
 use std::{
+    cell::RefCell,
+    collections::BTreeMap,
     io,
     mem::{size_of, zeroed},
     ptr,
@@ -77,7 +79,18 @@ impl Device for WindowsMonitor {
     }
 }
 
-pub fn monitors() -> Result<Devices, String> {
+#[derive(Clone)]
+struct DisplayDetails {
+    name: String,
+    serial: String,
+    technology: Option<DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY>,
+}
+
+thread_local! {
+    static DISPLAY_DETAILS: RefCell<BTreeMap<String, DisplayDetails>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+pub fn monitors(refresh: bool) -> Result<Devices, String> {
     let mut logical: Vec<(HMONITOR, i32)> = Vec::new();
     checked(unsafe {
         EnumDisplayMonitors(
@@ -87,12 +100,17 @@ pub fn monitors() -> Result<Devices, String> {
             (&mut logical as *mut Vec<_>) as LPARAM,
         )
     })?;
-    let mut result = Devices::new();
-    let paths = active_display_paths();
-    for (handle, x) in logical {
-        add_physical(&mut result, handle, x, &paths);
-    }
-    Ok(result)
+    DISPLAY_DETAILS.with_borrow_mut(|details| {
+        if refresh {
+            details.clear();
+        }
+        let mut result = Devices::new();
+        let mut paths = None;
+        for (handle, x) in logical {
+            add_physical(&mut result, handle, x, &mut paths, details);
+        }
+        Ok(result)
+    })
 }
 
 unsafe extern "system" fn collect_monitor(
@@ -110,7 +128,8 @@ fn add_physical(
     result: &mut Devices,
     logical: HMONITOR,
     x: i32,
-    paths: &[(String, DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY)],
+    paths: &mut Option<Vec<(String, DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY)>>,
+    details: &mut BTreeMap<String, DisplayDetails>,
 ) {
     let mut info: MONITORINFOEXW = unsafe { zeroed() };
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
@@ -135,39 +154,39 @@ fn add_physical(
             .get(index)
             .cloned()
             .unwrap_or_else(|| (format!("{source}#{index}"), String::new(), fallback.clone()));
-        let connection = paths
-            .iter()
-            .find(|(path, _)| path.eq_ignore_ascii_case(&interface))
-            .map(|&(_, technology)| technology);
-        if connection.is_some_and(is_internal) {
+        let key = id.to_ascii_uppercase();
+        let details = details.entry(key.clone()).or_insert_with(|| {
+            let technology = paths
+                .get_or_insert_with(active_display_paths)
+                .iter()
+                .find(|(path, _)| path.eq_ignore_ascii_case(&interface))
+                .map(|&(_, technology)| technology);
+            let (model, serial) = edid_details(&id).unwrap_or_default();
+            let name = [model, label, fallback]
+                .into_iter()
+                .find(|name| !name.is_empty())
+                .unwrap_or_else(|| "External monitor".into());
+            DisplayDetails {
+                name,
+                serial,
+                technology,
+            }
+        });
+        if details.technology.is_some_and(is_internal) {
             unsafe { DestroyPhysicalMonitor(physical.hPhysicalMonitor) };
             continue;
         }
-        let (model, serial) = edid_details(&id).unwrap_or_default();
-        let name = if !model.is_empty() {
-            model.clone()
-        } else if !label.is_empty() {
-            label
-        } else if !fallback.is_empty() {
-            fallback
-        } else {
-            "External monitor".into()
-        };
         result.push(Box::new(WindowsMonitor {
             handle: physical.hPhysicalMonitor,
             monitor: Monitor {
-                id: id.to_ascii_uppercase(),
-                model: if model.is_empty() {
-                    name.clone()
-                } else {
-                    model
-                },
-                name,
-                serial,
+                id: key,
+                model: details.name.clone(),
+                name: details.name.clone(),
+                serial: details.serial.clone(),
                 x,
                 current: Err("Input has not been read".into()),
                 inputs: Vec::new(),
-                connection: match connection {
+                connection: match details.technology {
                     Some(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI) => Some(Computer::Pc),
                     Some(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL) => {
                         Some(Computer::Laptop)

@@ -39,7 +39,7 @@ impl Device for MacMonitor {
     }
 }
 
-pub fn monitors() -> Result<Devices, String> {
+pub fn monitors(_: bool) -> Result<Devices, String> {
     let mut candidates = Vec::new();
     let mut counts = BTreeMap::new();
     for device in DdcMonitor::enumerate().map_err(|err| err.to_string())? {

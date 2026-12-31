@@ -25,6 +25,7 @@ pub struct PhotoResult {
 pub fn worker(
     cache: PathBuf,
     legacy: Option<PathBuf>,
+    wake: impl Fn() + Send + 'static,
 ) -> (Sender<PhotoRequest>, Receiver<PhotoResult>) {
     let (request_tx, request_rx) = mpsc::channel::<PhotoRequest>();
     let (result_tx, result_rx) = mpsc::channel();
@@ -41,6 +42,7 @@ pub fn worker(
             {
                 break;
             }
+            wake();
         }
     });
     (request_tx, result_rx)

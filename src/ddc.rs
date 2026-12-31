@@ -47,7 +47,10 @@ pub struct SwitchResult {
     pub result: Result<Option<u8>, String>,
 }
 
-pub fn worker(dry_run: bool) -> (Sender<Command>, Receiver<Outcome>) {
+pub fn worker(
+    dry_run: bool,
+    wake: impl Fn() + Send + 'static,
+) -> (Sender<Command>, Receiver<Outcome>) {
     let (command_tx, command_rx) = mpsc::channel();
     let (outcome_tx, outcome_rx) = mpsc::channel();
     thread::spawn(move || {
@@ -60,7 +63,7 @@ pub fn worker(dry_run: bool) -> (Sender<Command>, Receiver<Outcome>) {
                 } => Outcome::Scan {
                     manual,
                     reset,
-                    monitors: scan(known),
+                    monitors: scan(known, manual),
                 },
                 Command::Switch { side, targets } => Outcome::Switch {
                     side,
@@ -74,14 +77,15 @@ pub fn worker(dry_run: bool) -> (Sender<Command>, Receiver<Outcome>) {
             if outcome_tx.send(result).is_err() {
                 break;
             }
+            wake();
         }
     });
     (command_tx, outcome_rx)
 }
 
-fn scan(known: BTreeSet<String>) -> Result<Vec<Monitor>, String> {
+fn scan(known: BTreeSet<String>, refresh: bool) -> Result<Vec<Monitor>, String> {
     let mut monitors = Vec::new();
-    for mut device in platform::monitors()? {
+    for mut device in platform::monitors(refresh)? {
         let mut monitor = device.info().clone();
         monitor.current = read(device.as_mut());
         if monitor.connection.is_none() {
@@ -101,7 +105,7 @@ fn scan(known: BTreeSet<String>) -> Result<Vec<Monitor>, String> {
 }
 
 fn switch(targets: Vec<(String, u8)>, dry_run: bool) -> Vec<SwitchResult> {
-    let mut devices = platform::monitors();
+    let mut devices = platform::monitors(false);
     let mut results: Vec<_> = targets
         .iter()
         .map(|(id, input)| {
@@ -151,14 +155,14 @@ fn test_return(id: &str, home: u8, away: u8, dry_run: bool) -> Result<bool, Stri
     if home == away {
         return Err("Choose two different input numbers first".into());
     }
-    let mut before = platform::monitors()?;
+    let mut before = platform::monitors(false)?;
     let original = find(&mut before, id)?;
     if read(original)? != home {
         return Err("The monitor must show this computer before starting the test".into());
     }
     write(original, away, dry_run)?;
     thread::sleep(Duration::from_secs(6));
-    let mut after = platform::monitors().unwrap_or_default();
+    let mut after = platform::monitors(false).unwrap_or_default();
     let device = find(&mut after, id).unwrap_or(original);
     if device.read().ok() == Some(home) {
         return Err("The monitor already returned by itself, or never left this input".into());
