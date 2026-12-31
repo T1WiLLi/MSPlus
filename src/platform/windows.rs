@@ -1,7 +1,7 @@
 use super::{Device, Devices, UsbDevices};
 use crate::model::{
-    capabilities_inputs, layout_matches, validate_layout, Computer, DesktopDisplay, Monitor,
-    Placement,
+    capabilities_inputs, is_live_layout, layout_matches, validate_layout, Computer, DesktopDisplay,
+    Monitor, Placement, Rotation,
 };
 use std::{
     cell::RefCell,
@@ -350,6 +350,12 @@ fn describe_paths(
                         y: source.position.y,
                         width: source.width,
                         height: source.height,
+                        rotation: Some(match path.targetInfo.rotation {
+                            DISPLAYCONFIG_ROTATION_ROTATE90 => Rotation::Right,
+                            DISPLAYCONFIG_ROTATION_ROTATE180 => Rotation::Inverted,
+                            DISPLAYCONFIG_ROTATION_ROTATE270 => Rotation::Left,
+                            _ => Rotation::Landscape,
+                        }),
                     },
                     name,
                     primary: source.position.x == 0 && source.position.y == 0,
@@ -370,7 +376,7 @@ pub fn desktop_displays() -> Result<Vec<DesktopDisplay>, String> {
 
 pub fn apply_positions(layout: &[Placement], persist: bool) -> Result<(), String> {
     validate_layout(layout)?;
-    let (paths, mut modes) = query_display_config()?;
+    let (mut paths, mut modes) = query_display_config()?;
     let entries = describe_paths(&paths, &modes);
     let displays: Vec<_> = entries.iter().map(|(_, display)| display.clone()).collect();
     if entries.len() != paths.len() || !layout_matches(layout, &displays) {
@@ -379,7 +385,15 @@ pub fn apply_positions(layout: &[Placement], persist: bool) -> Result<(), String
                 .into(),
         );
     }
-    for (index, display) in entries {
+    let rotates = layout.iter().any(|p| {
+        displays.iter().any(|display| {
+            p.id == display.position.id
+                && p.rotation
+                    .is_some_and(|rotation| rotation != display.position.orientation())
+        })
+    });
+    let previous = rotates.then(|| (paths.clone(), modes.clone()));
+    for ((index, display), path) in entries.into_iter().zip(&mut paths) {
         let p = layout
             .iter()
             .find(|p| p.id == display.position.id)
@@ -387,8 +401,52 @@ pub fn apply_positions(layout: &[Placement], persist: bool) -> Result<(), String
         let source = unsafe { &mut modes[index].Anonymous.sourceMode };
         source.position.x = p.x;
         source.position.y = p.y;
+        source.width = p.width;
+        source.height = p.height;
+        if let Some(rotation) = p.rotation {
+            path.targetInfo.rotation = match rotation {
+                Rotation::Landscape => DISPLAYCONFIG_ROTATION_IDENTITY,
+                Rotation::Right => DISPLAYCONFIG_ROTATION_ROTATE90,
+                Rotation::Inverted => DISPLAYCONFIG_ROTATION_ROTATE180,
+                Rotation::Left => DISPLAYCONFIG_ROTATION_ROTATE270,
+            };
+        }
     }
-    let set = |flags| unsafe {
+    let mut flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+    let mut restore = None;
+    if let Err(err) = set_display_config(&paths, &modes, flags | SDC_VALIDATE) {
+        let Some(previous) = previous else {
+            return Err(err);
+        };
+        // Some drivers need to renegotiate the timings on a quarter-turn.
+        flags |= SDC_ALLOW_CHANGES;
+        set_display_config(&paths, &modes, flags | SDC_VALIDATE)?;
+        restore = Some(previous);
+    }
+    let apply = SDC_APPLY | if persist { SDC_SAVE_TO_DATABASE } else { 0 };
+    set_display_config(&paths, &modes, flags | apply)?;
+    if let Some((previous_paths, previous_modes)) =
+        restore.filter(|_| !desktop_displays().is_ok_and(|live| is_live_layout(layout, &live)))
+    {
+        set_display_config(
+            &previous_paths,
+            &previous_modes,
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG | apply,
+        )
+        .map_err(|err| format!("Windows adjusted the requested layout and the previous layout could not be restored: {err}"))?;
+        return Err(
+            "Windows adjusted the requested layout. The previous layout was restored.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn set_display_config(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+    flags: u32,
+) -> Result<(), String> {
+    check_config(unsafe {
         SetDisplayConfig(
             paths.len() as u32,
             paths.as_ptr(),
@@ -396,11 +454,7 @@ pub fn apply_positions(layout: &[Placement], persist: bool) -> Result<(), String
             modes.as_ptr(),
             flags,
         )
-    };
-    check_config(set(SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE))?;
-    check_config(set(SDC_USE_SUPPLIED_DISPLAY_CONFIG
-        | SDC_APPLY
-        | if persist { SDC_SAVE_TO_DATABASE } else { 0 }))
+    })
 }
 
 pub fn suggested_legacy() -> Computer {

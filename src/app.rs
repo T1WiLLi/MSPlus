@@ -3,8 +3,8 @@ use crate::{
     ddc::{self, Command, LayoutOperation, Outcome},
     desktop::{Action, Desktop},
     model::{
-        layout_matches, validate_layout, DesktopDisplay, DeviceId, Monitor, MonitorSettings,
-        Placement,
+        is_live_layout, layout_matches, validate_layout, DesktopDisplay, DeviceId, Monitor,
+        MonitorSettings, Placement,
     },
     photos::{self, PhotoRequest, PhotoResult},
     platform, ui,
@@ -51,6 +51,7 @@ pub struct App {
     pub page: Page,
     pub displays: Vec<DesktopDisplay>,
     pub arrangement: Vec<Placement>,
+    pub primary_display: Option<String>,
     pub layout_preview: Option<LayoutPreview>,
     pub desktop_error: Option<String>,
     pub draft: Settings,
@@ -122,6 +123,7 @@ impl App {
             page: Page::Desk,
             displays: Vec::new(),
             arrangement: Vec::new(),
+            primary_display: None,
             layout_preview: None,
             desktop_error: None,
             startup,
@@ -361,11 +363,37 @@ impl App {
     }
 
     pub fn reload_arrangement(&mut self) {
-        self.arrangement = self
-            .displays
+        self.set_arrangement(
+            self.displays
+                .iter()
+                .map(|display| display.position.clone())
+                .collect(),
+        );
+    }
+
+    fn set_arrangement(&mut self, positions: Vec<Placement>) {
+        self.primary_display = positions
             .iter()
-            .map(|display| display.position.clone())
-            .collect();
+            .find(|p| p.x == 0 && p.y == 0)
+            .or_else(|| positions.first())
+            .map(|p| p.id.clone());
+        self.arrangement = positions;
+    }
+
+    pub fn normalized_arrangement(&self) -> Vec<Placement> {
+        let origin = self
+            .arrangement
+            .iter()
+            .find(|p| self.primary_display.as_ref() == Some(&p.id))
+            .map_or((0, 0), |p| (p.x, p.y));
+        self.arrangement
+            .iter()
+            .map(|p| Placement {
+                x: p.x.saturating_sub(origin.0),
+                y: p.y.saturating_sub(origin.1),
+                ..p.clone()
+            })
+            .collect()
     }
 
     pub fn preview_arrangement(&mut self) {
@@ -378,7 +406,8 @@ impl App {
             );
             return;
         }
-        if let Err(err) = validate_layout(&self.arrangement) {
+        let requested = self.normalized_arrangement();
+        if let Err(err) = validate_layout(&requested) {
             self.warning = Some(err);
             return;
         }
@@ -393,13 +422,13 @@ impl App {
             .collect();
         self.layout_preview = Some(LayoutPreview {
             before,
-            requested: self.arrangement.clone(),
+            requested: requested.clone(),
             deadline: None,
         });
         self.warning = None;
         self.status = "Applying a temporary arrangement…".into();
         self.submit(Command::Layout {
-            positions: self.arrangement.clone(),
+            positions: requested,
             persist: false,
             operation: LayoutOperation::Preview,
         });
@@ -427,14 +456,75 @@ impl App {
         });
     }
 
-    pub fn load_saved_arrangement(&mut self) {
-        if let Some(saved) = self
-            .settings
-            .local
-            .and_then(|id| self.settings.layouts.get(&id))
-        {
-            self.arrangement.clone_from(saved);
+    pub fn load_saved_arrangement(&mut self, device: DeviceId, name: Option<&str>) {
+        let saved = match name {
+            Some(name) => self
+                .settings
+                .presets
+                .get(&device)
+                .and_then(|presets| presets.get(name)),
+            None => self.settings.layouts.get(&device),
+        };
+        if let Some(saved) = saved.cloned() {
+            let mut positions = saved;
+            for p in &mut positions {
+                if p.rotation.is_none() {
+                    p.rotation = self
+                        .displays
+                        .iter()
+                        .find(|display| {
+                            display.position.id == p.id
+                                && (display.position.width, display.position.height)
+                                    == (p.width, p.height)
+                        })
+                        .and_then(|display| display.position.rotation);
+                }
+            }
+            self.set_arrangement(positions);
+            self.warning = None;
+            self.status = format!(
+                "Loaded {} for {}.",
+                name.unwrap_or("last applied layout"),
+                self.settings.label(device)
+            );
         }
+    }
+
+    pub fn save_layout_preset(&mut self, device: DeviceId, name: &str) -> bool {
+        let positions = self.normalized_arrangement();
+        if let Err(err) = validate_layout(&positions) {
+            self.warning = Some(err);
+            return false;
+        }
+        let name = name.trim();
+        if name.is_empty()
+            || !self
+                .settings
+                .devices
+                .iter()
+                .any(|source| source.id == device)
+        {
+            return false;
+        }
+        let mut settings = self.settings.clone();
+        settings
+            .presets
+            .entry(device)
+            .or_default()
+            .insert(name.into(), positions.clone());
+        if let Err(err) = settings.save(&self.settings_path) {
+            self.warning = Some(format!("Could not save preset: {err}"));
+            return false;
+        }
+        self.settings = settings;
+        self.draft
+            .presets
+            .entry(device)
+            .or_default()
+            .insert(name.into(), positions);
+        self.warning = None;
+        self.status = format!("Saved {} for {}.", name, self.settings.label(device));
+        true
     }
 
     pub fn auto_configure(&mut self) {
@@ -545,9 +635,11 @@ impl App {
             } => {
                 match desktop {
                     Ok(desktop) => {
+                        let follow_live = self.arrangement.is_empty()
+                            || is_live_layout(&self.normalized_arrangement(), &self.displays);
                         self.desktop_error = None;
                         self.displays = desktop;
-                        if self.arrangement.is_empty() {
+                        if follow_live {
                             self.reload_arrangement();
                         }
                     }
@@ -649,6 +741,9 @@ impl App {
             .map(|display| Placement {
                 x: 0,
                 y: 0,
+                width: display.position.width.min(display.position.height),
+                height: display.position.width.max(display.position.height),
+                rotation: None,
                 ..display.position.clone()
             })
             .collect();
@@ -670,10 +765,7 @@ impl App {
             .and_then(|id| self.settings.layouts.get(&id))
         {
             if layout_matches(positions, &self.displays)
-                && self
-                    .displays
-                    .iter()
-                    .any(|d| !positions.contains(&d.position))
+                && !is_live_layout(positions, &self.displays)
             {
                 self.submit(Command::Layout {
                     positions: positions.clone(),
@@ -708,19 +800,35 @@ impl App {
             LayoutOperation::Keep => {
                 if let Some(preview) = self.layout_preview.take() {
                     if let Some(local) = self.settings.local {
-                        self.settings.layouts.insert(local, preview.requested);
+                        self.settings
+                            .layouts
+                            .insert(local, preview.requested.clone());
+                        self.draft.layouts.insert(local, preview.requested.clone());
                         self.persist();
                     }
+                    self.record_live_layout(&preview.requested);
                 }
                 self.status = "Arrangement saved for this computer.".into();
             }
             LayoutOperation::Revert => {
-                self.layout_preview = None;
+                if let Some(preview) = self.layout_preview.take() {
+                    self.record_live_layout(&preview.before);
+                }
                 self.status = "Previous arrangement restored.".into();
             }
             LayoutOperation::Restore => self.status = "Saved arrangement restored.".into(),
         }
         self.next_scan = now;
+    }
+
+    fn record_live_layout(&mut self, positions: &[Placement]) {
+        for display in &mut self.displays {
+            if let Some(position) = positions.iter().find(|p| p.id == display.position.id) {
+                display.position = position.clone();
+                display.primary = position.x == 0 && position.y == 0;
+            }
+        }
+        self.reload_arrangement();
     }
 
     fn update_screens(&mut self, monitors: Vec<Monitor>, manual: bool, reset: bool, now: Instant) {

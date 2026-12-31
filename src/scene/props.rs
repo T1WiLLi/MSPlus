@@ -1,5 +1,8 @@
 use super::{Camera, Desk, Layers, Panel, Point};
-use crate::{app::App, model::DeviceId};
+use crate::{
+    app::App,
+    model::{DeviceId, Rotation},
+};
 use eframe::egui::{self, pos2, Color32, Mesh, Painter, Shape, Stroke, Vec2};
 
 const EDGE: Color32 = Color32::from_rgb(79, 83, 90);
@@ -378,6 +381,7 @@ pub(super) fn display(
     app: &App,
     screen: Option<&crate::app::Screen>,
     panel: Panel,
+    orientation: Rotation,
     selected: bool,
 ) -> Vec<Shape> {
     let mut layers = Layers {
@@ -430,9 +434,7 @@ pub(super) fn display(
     let screen_uv = screen.and_then(|screen| app.screen_uv.get(&screen.monitor.model).copied());
     if let Some(texture) = screen.and_then(|screen| app.textures.get(&screen.monitor.model)) {
         let mut uv = screen_uv.unwrap_or([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
-        if panel.height > panel.width && texture.aspect_ratio() > 1.0 {
-            uv.rotate_right(1);
-        }
+        uv.rotate_right(orientation.quarter_turns());
         layers.textured_screen(panel, texture.id(), uv);
     } else {
         layers.surface(

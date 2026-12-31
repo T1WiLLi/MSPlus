@@ -1,5 +1,7 @@
 use super::{Device, Devices, UsbDevices};
-use crate::model::{layout_matches, validate_layout, Computer, DesktopDisplay, Monitor, Placement};
+use crate::model::{
+    layout_matches, validate_layout, Computer, DesktopDisplay, Monitor, Placement, Rotation,
+};
 use core_graphics::display::CGDisplay;
 use ddc::{Ddc, DdcHost};
 use ddc_macos::Monitor as DdcMonitor;
@@ -107,6 +109,9 @@ fn current_displays() -> Result<Vec<(CGDisplay, DesktopDisplay)>, String> {
                     y: bounds.origin.y as i32,
                     width: bounds.size.width as u32,
                     height: bounds.size.height as u32,
+                    rotation: Some(
+                        Rotation::ALL[(display.rotation() / 90.0).round().rem_euclid(4.0) as usize],
+                    ),
                 },
                 name: if display.is_builtin() {
                     "Built-in display".into()
@@ -137,6 +142,18 @@ pub fn apply_positions(layout: &[Placement], persist: bool) -> Result<(), String
         return Err(
             "The active macOS displays have changed or are mirrored. Reload the arrangement."
                 .into(),
+        );
+    }
+    if layout.iter().any(|position| {
+        summaries.iter().any(|display| {
+            display.position.id == position.id
+                && position
+                    .rotation
+                    .is_some_and(|rotation| rotation != display.position.orientation())
+        })
+    }) {
+        return Err(
+            "Set the matching rotation in macOS Displays settings, then apply this layout.".into(),
         );
     }
     let main = CGDisplay::main();

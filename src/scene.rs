@@ -40,11 +40,18 @@ pub struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
-            yaw: -0.09,
-            pitch: 0.38,
+            yaw: -0.065,
+            pitch: 0.27,
             zoom: 1.0,
             pan: Vec2::ZERO,
         }
+    }
+}
+
+impl View {
+    pub fn orbit(&mut self, delta: Vec2) {
+        self.yaw = (self.yaw - delta.x * 0.005).clamp(-0.52, 0.52);
+        self.pitch = (self.pitch + delta.y * 0.004).clamp(0.12, 0.50);
     }
 }
 
@@ -116,18 +123,23 @@ struct Desk {
 }
 
 impl Desk {
-    fn new(positions: impl Iterator<Item = Placement>) -> Self {
-        let positions: Vec<_> = positions.collect();
-        let left = positions.iter().map(|p| p.x as f32).fold(0.0, f32::min);
+    fn new(positions: &[Placement]) -> Self {
+        let left = positions
+            .iter()
+            .map(|p| p.x as f32)
+            .fold(f32::MAX, f32::min);
         let right = positions
             .iter()
             .map(|p| p.x as f32 + p.width as f32)
-            .fold(160.0, f32::max);
-        let top = positions.iter().map(|p| p.y as f32).fold(0.0, f32::min);
+            .fold(f32::MIN, f32::max);
+        let top = positions
+            .iter()
+            .map(|p| p.y as f32)
+            .fold(f32::MAX, f32::min);
         let bottom = positions
             .iter()
             .map(|p| p.y as f32 + p.height as f32)
-            .fold(160.0, f32::max);
+            .fold(f32::MIN, f32::max);
         let unit = 1.0 / (bottom - top).max(1000.0);
         Self {
             left,
@@ -151,7 +163,7 @@ impl Desk {
             width,
             height,
             center: Point::new(x, y + height / 2.0, -0.12),
-            angle: (x * 0.24).clamp(-0.47, 0.47),
+            angle: (-x * 0.12).clamp(-0.22, 0.22),
         }
     }
 }
@@ -359,6 +371,12 @@ pub struct Hit {
 }
 
 impl Hit {
+    pub fn rotate_handle(&self, area: Rect) -> Rect {
+        let bounds = area.shrink(16.0);
+        let corner = self.quad[1] + vec2(4.0, -5.0);
+        Rect::from_center_size(corner.clamp(bounds.min, bounds.max), vec2(26.0, 26.0))
+    }
+
     pub fn contains(&self, point: Pos2) -> bool {
         let mut sides = (false, false);
         for index in 0..4 {
@@ -391,13 +409,14 @@ pub fn paint(
     area: Rect,
     app: &App,
     positions: &[Placement],
+    reference: &[Placement],
     view: View,
     selected: Option<&str>,
 ) -> Vec<Hit> {
     if positions.is_empty() {
         return Vec::new();
     }
-    let desk = Desk::new(app.displays.iter().map(|display| display.position.clone()));
+    let desk = Desk::new(reference);
     let camera = Camera::new(view, area, desk);
     let mut layers = Layers {
         camera,
@@ -461,7 +480,14 @@ pub fn paint(
                 );
             }
         }
-        let features = props::display(camera, app, screen, panel, highlight);
+        let features = props::display(
+            camera,
+            app,
+            screen,
+            panel,
+            position.orientation(),
+            highlight,
+        );
         cabinets.add(&[panel.center], Shape::Vec(features));
         let x_axis = (camera.project(Point::new(
             panel.center.x + desk.unit * 100.0,
@@ -504,6 +530,7 @@ mod tests {
             y: -200,
             width: 1080,
             height: 1920,
+            rotation: None,
         };
         let landscape = Placement {
             id: "center".into(),
@@ -511,8 +538,9 @@ mod tests {
             y: 0,
             width: 2560,
             height: 1440,
+            rotation: None,
         };
-        let desk = Desk::new([portrait.clone(), landscape].into_iter());
+        let desk = Desk::new(&[portrait.clone(), landscape]);
         let panel = desk.monitor(&portrait);
         assert!(panel.height > panel.width);
         let camera = Camera::new(

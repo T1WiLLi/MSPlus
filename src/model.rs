@@ -148,6 +148,35 @@ impl MonitorSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub enum Rotation {
+    Landscape,
+    Right,
+    Inverted,
+    Left,
+}
+
+impl Rotation {
+    pub const ALL: [Self; 4] = [Self::Landscape, Self::Right, Self::Inverted, Self::Left];
+
+    pub fn quarter_turns(self) -> usize {
+        self as usize
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Landscape => "Landscape",
+            Self::Right => "Portrait right",
+            Self::Inverted => "Landscape flipped",
+            Self::Left => "Portrait left",
+        }
+    }
+
+    pub fn swaps_axes(self, previous: Self) -> bool {
+        self.quarter_turns() % 2 != previous.quarter_turns() % 2
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Placement {
     pub id: String,
@@ -155,6 +184,18 @@ pub struct Placement {
     pub y: i32,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<Rotation>,
+}
+
+impl Placement {
+    pub fn orientation(&self) -> Rotation {
+        self.rotation.unwrap_or(if self.height > self.width {
+            Rotation::Right
+        } else {
+            Rotation::Landscape
+        })
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -169,12 +210,53 @@ pub fn layout_matches(layout: &[Placement], displays: &[DesktopDisplay]) -> bool
     layout.len() == displays.len()
         && layout.iter().all(|p| {
             displays.iter().any(|d| {
-                !d.mirrored
-                    && d.position.id == p.id
-                    && d.position.width == p.width
-                    && d.position.height == p.height
+                let live = &d.position;
+                let size = if p.rotation.is_some() && p.orientation().swaps_axes(live.orientation())
+                {
+                    (live.height, live.width)
+                } else {
+                    (live.width, live.height)
+                };
+                !d.mirrored && live.id == p.id && size == (p.width, p.height)
             })
         })
+}
+
+pub fn is_live_layout(layout: &[Placement], displays: &[DesktopDisplay]) -> bool {
+    layout.len() == displays.len()
+        && layout.iter().all(|p| {
+            displays.iter().any(|d| {
+                let live = &d.position;
+                p.id == live.id
+                    && (p.x, p.y, p.width, p.height) == (live.x, live.y, live.width, live.height)
+                    && p.rotation
+                        .is_none_or(|rotation| rotation == live.orientation())
+            })
+        })
+}
+
+pub fn rotate_display(layout: &mut [Placement], index: usize, rotation: Rotation) {
+    let current = &mut layout[index];
+    if !rotation.swaps_axes(current.orientation()) {
+        current.rotation = Some(rotation);
+        return;
+    }
+    let right = current.x + current.width as i32;
+    let bottom = current.y + current.height as i32;
+    let width_change = current.height as i32 - current.width as i32;
+    std::mem::swap(&mut current.width, &mut current.height);
+    current.rotation = Some(rotation);
+    // Keep the common side-by-side and stacked layouts joined on their existing edges.
+    for (other_index, other) in layout.iter_mut().enumerate() {
+        if other_index != index {
+            if other.x >= right {
+                other.x += width_change;
+            }
+            if other.y >= bottom {
+                other.y -= width_change;
+            }
+        }
+    }
 }
 
 pub fn validate_layout(layout: &[Placement]) -> Result<(), String> {
@@ -306,6 +388,7 @@ mod tests {
             y: 0,
             width: 1920,
             height: 1080,
+            rotation: None,
         };
         let mut other = Placement {
             id: "other".into(),
@@ -313,11 +396,52 @@ mod tests {
             y: -400,
             width: 1080,
             height: 1920,
+            rotation: None,
         };
         assert!(validate_layout(&[primary.clone(), other.clone()]).is_ok());
         other.x -= 1;
         assert!(validate_layout(&[primary.clone(), other.clone()]).is_err());
         other.x += 2;
         assert!(validate_layout(&[primary, other]).is_err());
+    }
+
+    #[test]
+    fn quarter_turns_keep_adjacent_screens_joined_and_preserve_their_mode() {
+        let screen = |id: &str, x| Placement {
+            id: id.into(),
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            rotation: Some(Rotation::Landscape),
+        };
+        let mut layout = vec![
+            screen("left", -1920),
+            screen("center", 0),
+            screen("right", 1920),
+        ];
+        let live: Vec<_> = layout
+            .iter()
+            .map(|position| DesktopDisplay {
+                name: position.id.clone(),
+                primary: position.x == 0,
+                mirrored: false,
+                position: position.clone(),
+            })
+            .collect();
+        rotate_display(&mut layout, 1, Rotation::Right);
+        assert_eq!(
+            (layout[1].width, layout[1].height, layout[2].x),
+            (1080, 1920, 1080)
+        );
+        assert!(layout_matches(&layout, &live));
+        assert!(validate_layout(&layout).is_ok());
+        rotate_display(&mut layout, 1, Rotation::Left);
+        assert_eq!(
+            (layout[1].width, layout[1].height, layout[2].x),
+            (1080, 1920, 1080)
+        );
+        rotate_display(&mut layout, 1, Rotation::Landscape);
+        assert!(is_live_layout(&layout, &live));
     }
 }

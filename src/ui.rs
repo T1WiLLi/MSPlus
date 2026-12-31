@@ -1,11 +1,10 @@
+mod desk;
+
 use crate::{
-    app::{App, Page, Screen},
-    model::{input_name, DeviceId, MonitorSettings, Placement},
-    platform, scene,
+    app::{App, Page},
+    model::{input_name, DeviceId, MonitorSettings},
 };
-use eframe::egui::{
-    self, pos2, vec2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
-};
+use eframe::egui::{self, pos2, vec2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind};
 use std::time::{Duration, Instant};
 
 const BACKGROUND: Color32 = Color32::from_rgb(24, 26, 29);
@@ -135,7 +134,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 .inner_margin(egui::Margin::same(22)),
         )
         .show(ctx, |ui| match app.page {
-            Page::Desk => desk(app, ui),
+            Page::Desk => desk::show(app, ui),
             Page::Settings => settings(app, ui),
         });
     confirm_test(app, ctx);
@@ -166,6 +165,7 @@ enum Icon {
     Minimize,
     Close,
     Refresh,
+    Rotate,
     Configure,
     ResetView,
     Help,
@@ -296,7 +296,7 @@ fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: Co
             segment((-5.0, -5.0), (5.0, 5.0));
             segment((5.0, -5.0), (-5.0, 5.0));
         }
-        Icon::Refresh | Icon::ResetView => {
+        Icon::Refresh | Icon::Rotate | Icon::ResetView => {
             let reset = matches!(icon, Icon::ResetView);
             let path = (0..=18)
                 .map(|index| {
@@ -375,13 +375,9 @@ fn paint_icon(painter: &egui::Painter, center: egui::Pos2, icon: Icon, color: Co
 
 fn desk_status_actions(app: &mut App, ui: &mut egui::Ui) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let _ = icon_button(ui, Icon::Help, "Click a screen to choose its input. Drag to orbit, Shift-drag to pan. In Arrange displays, drag a screen to move it.", true);
+        let _ = icon_button(ui, Icon::Help, "Drag a display to move it. Use its rotate handle or right-click for orientation. Drag the background to orbit, or Shift-drag to pan.", true);
         if icon_button(ui, Icon::ResetView, "Reset camera view", true).clicked() {
-            ui.ctx().data_mut(|data| {
-                let mut state = data.get_temp::<DeskState>(egui::Id::new("desk-scene")).unwrap_or_default();
-                state.view = scene::View::default();
-                data.insert_temp(egui::Id::new("desk-scene"), state);
-            });
+            desk::reset_camera(ui.ctx());
         }
         if icon_button(ui, Icon::Configure, "Auto-configure this computer", !app.busy).clicked() { app.auto_configure(); }
         if icon_button(ui, Icon::Refresh, "Refresh displays", !app.busy).clicked() { app.scan(true, false); }
@@ -404,396 +400,6 @@ fn primary(text: &str) -> egui::Button<'_> {
     egui::Button::new(text)
         .fill(BLUE)
         .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.6)))
-}
-
-#[derive(Clone, Default)]
-struct DeskState {
-    view: scene::View,
-    arranging: bool,
-    selected: Option<String>,
-    dragging: Option<String>,
-    remainder: Vec2,
-}
-
-fn desk(app: &mut App, ui: &mut egui::Ui) {
-    let mut state = ui
-        .ctx()
-        .data_mut(|data| data.get_temp::<DeskState>(egui::Id::new("desk-scene")))
-        .unwrap_or_default();
-    ui.horizontal_wrapped(|ui| {
-        heading(ui, "Displays");
-        if ui
-            .selectable_label(state.arranging, "Arrange displays")
-            .clicked()
-        {
-            state.arranging = !state.arranging;
-            if state.arranging {
-                app.reload_arrangement();
-            }
-        }
-        if state.arranging {
-            let valid = crate::model::layout_matches(&app.arrangement, &app.displays);
-            if ui
-                .add_enabled(valid && !app.busy, primary("Apply arrangement"))
-                .clicked()
-            {
-                app.preview_arrangement();
-            }
-            if ui.button("Reset draft").clicked() {
-                app.reload_arrangement();
-            }
-            let saved = app
-                .this_computer()
-                .is_some_and(|id| app.settings.layouts.contains_key(&id));
-            if ui
-                .add_enabled(saved, egui::Button::new("Load saved layout"))
-                .clicked()
-            {
-                app.load_saved_arrangement();
-            }
-        }
-    });
-    let mut switch = None;
-    let width = ui.available_width();
-    egui::ScrollArea::horizontal()
-        .id_salt("sources")
-        .max_width(width)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (index, source) in app.settings.devices.iter().enumerate() {
-                    let bound = app.screens.iter().any(|screen| {
-                        screen.reachable
-                            && app
-                                .settings
-                                .monitors
-                                .get(&screen.monitor.id)
-                                .and_then(|monitor| monitor.input(source.id))
-                                .is_some()
-                    });
-                    let kind = if index == 0 && source.name.to_lowercase().contains("laptop") {
-                        Icon::Laptop
-                    } else {
-                        Icon::Display
-                    };
-                    if source_tile(ui, &source.name, kind, bound).clicked() {
-                        switch = Some((source.id, None));
-                    }
-                }
-            });
-        });
-    if let Some(error) = &app.desktop_error {
-        ui.label(RichText::new(error).color(AMBER));
-    }
-    if app.displays.is_empty() {
-        ui.label(
-            RichText::new(if app.busy {
-                "Looking for displays…"
-            } else {
-                platform::desktop_note().unwrap_or("Connect a display and choose Refresh.")
-            })
-            .color(MUTED),
-        );
-    } else {
-        let height = (ui.available_height() - 122.0).clamp(285.0, 630.0);
-        egui::ScrollArea::vertical()
-            .id_salt("desk-scroll")
-            .show(ui, |ui| {
-                surface().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Desk & OS arrangement").strong());
-                        if state.arranging {
-                            ui.label(
-                                RichText::new(
-                                    if crate::model::layout_matches(&app.arrangement, &app.displays)
-                                    {
-                                        "Drag a display to move it"
-                                    } else {
-                                        "Display set changed or is mirrored. Reset the draft."
-                                    },
-                                )
-                                .color(MUTED),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("+").on_hover_text("Zoom in").clicked() {
-                                state.view.zoom = (state.view.zoom * 1.16).min(2.6);
-                            }
-                            if ui.small_button("−").on_hover_text("Zoom out").clicked() {
-                                state.view.zoom = (state.view.zoom / 1.16).max(0.65);
-                            }
-                        });
-                    });
-                    scene_widget(app, ui, height, &mut state);
-                    if let Some(id) = state.selected.clone() {
-                        if state.arranging {
-                            arrangement_controls(app, ui, &mut state, &id);
-                        } else if let Some(source) = screen_controls(app, ui, &id) {
-                            switch = Some((
-                                source,
-                                app.screens
-                                    .iter()
-                                    .find(|s| s.monitor.desktop_id == id)
-                                    .map(|s| s.monitor.id.clone()),
-                            ));
-                        }
-                    }
-                });
-            });
-    }
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(egui::Id::new("desk-scene"), state));
-    if let Some((source, display)) = switch {
-        app.switch(source, display.as_deref(), false);
-    }
-}
-
-fn scene_widget(app: &mut App, ui: &mut egui::Ui, height: f32, state: &mut DeskState) {
-    let (area, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
-    let live: Vec<_> = app
-        .displays
-        .iter()
-        .map(|display| display.position.clone())
-        .collect();
-    let positions = if state.arranging {
-        &app.arrangement
-    } else {
-        &live
-    };
-    let can_edit =
-        state.arranging && !app.busy && crate::model::layout_matches(positions, &app.displays);
-    let pan = ui.input(|input| input.modifiers.shift || input.pointer.middle_down());
-    let hits = scene::paint(
-        &ui.painter().with_clip_rect(area),
-        area,
-        app,
-        positions,
-        state.view,
-        state.selected.as_deref(),
-    );
-    let hovered = response
-        .interact_pointer_pos()
-        .or_else(|| response.hover_pos())
-        .and_then(|pos| hits.iter().find(|hit| hit.contains(pos)));
-    if state.selected.is_none()
-        || positions
-            .iter()
-            .all(|p| Some(&p.id) != state.selected.as_ref())
-    {
-        state.selected = positions
-            .iter()
-            .find(|p| p.x == 0 && p.y == 0)
-            .or_else(|| positions.first())
-            .map(|p| p.id.clone());
-    }
-    if response.clicked() {
-        if let Some(hit) = hovered {
-            state.selected = Some(hit.id.clone());
-            ui.ctx().request_repaint();
-        }
-    }
-    if response.drag_started() {
-        state.dragging = None;
-        state.remainder = Vec2::ZERO;
-        if response.dragged_by(egui::PointerButton::Primary) {
-            if let Some(hit) = hovered {
-                state.selected = Some(hit.id.clone());
-                if can_edit
-                    && !pan
-                    && positions
-                        .iter()
-                        .any(|p| p.id == hit.id && (p.x != 0 || p.y != 0))
-                {
-                    state.dragging = Some(hit.id.clone());
-                }
-            }
-        }
-    }
-    if response.dragged() {
-        let delta = response.drag_delta();
-        if let Some(id) = &state.dragging {
-            if let Some(hit) = hits.iter().find(|hit| hit.id == *id) {
-                if let Some(position) = app.arrangement.iter_mut().find(|p| p.id == *id) {
-                    let movement = state.remainder + hit.desktop_delta(delta);
-                    let applied = vec2(movement.x.round(), movement.y.round());
-                    state.remainder = movement - applied;
-                    position.x = (position.x + applied.x as i32).clamp(-20_000, 20_000);
-                    position.y = (position.y + applied.y as i32).clamp(-20_000, 20_000);
-                }
-            }
-        } else if pan {
-            state.view.pan = (state.view.pan + delta).clamp(-area.size() * 2.0, area.size() * 2.0);
-        } else {
-            state.view.yaw = (state.view.yaw - delta.x * 0.008).clamp(-1.12, 1.12);
-            state.view.pitch = (state.view.pitch + delta.y * 0.006).clamp(0.08, 0.72);
-        }
-        ui.ctx().request_repaint();
-    }
-    if response.drag_stopped() {
-        if let Some(id) = state.dragging.take() {
-            if let Some(index) = app
-                .arrangement
-                .iter()
-                .position(|position| position.id == id)
-            {
-                snap(&mut app.arrangement, index, 96);
-            }
-        }
-    }
-    let cursor = if response.dragged() {
-        egui::CursorIcon::Grabbing
-    } else if hovered.is_some() {
-        if can_edit {
-            egui::CursorIcon::Grab
-        } else {
-            egui::CursorIcon::PointingHand
-        }
-    } else {
-        egui::CursorIcon::Grab
-    };
-    response.on_hover_cursor(cursor);
-}
-
-fn arrangement_controls(app: &mut App, ui: &mut egui::Ui, state: &mut DeskState, id: &str) {
-    let mut chosen = id.to_owned();
-    ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt("coordinate-display")
-            .selected_text(display_name(&app.screens, &app.displays, id))
-            .show_ui(ui, |ui| {
-                for position in &app.arrangement {
-                    ui.selectable_value(
-                        &mut chosen,
-                        position.id.clone(),
-                        display_name(&app.screens, &app.displays, &position.id),
-                    );
-                }
-            });
-        let valid = crate::model::layout_matches(&app.arrangement, &app.displays);
-        if let Some(position) = app
-            .arrangement
-            .iter_mut()
-            .find(|position| position.id == chosen)
-        {
-            let primary = position.x == 0 && position.y == 0;
-            ui.add_enabled(
-                !primary && valid,
-                egui::DragValue::new(&mut position.x)
-                    .range(-20_000..=20_000)
-                    .prefix("X "),
-            );
-            ui.add_enabled(
-                !primary && valid,
-                egui::DragValue::new(&mut position.y)
-                    .range(-20_000..=20_000)
-                    .prefix("Y "),
-            );
-            if ui
-                .add_enabled(!primary && valid, egui::Button::new("Make primary"))
-                .clicked()
-            {
-                let (x, y) = (position.x, position.y);
-                for other in &mut app.arrangement {
-                    other.x -= x;
-                    other.y -= y;
-                }
-            }
-        }
-    });
-    state.selected = Some(chosen);
-}
-
-fn screen_controls(app: &App, ui: &mut egui::Ui, id: &str) -> Option<DeviceId> {
-    let mut requested = None;
-    let screen = app
-        .screens
-        .iter()
-        .find(|screen| screen.monitor.desktop_id == id)?;
-    let display = &screen.monitor;
-    let saved = app.settings.monitors.get(&display.id);
-    let current = app.active_source(screen);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(saved.map_or(&display.name, |saved| &saved.name)).strong());
-        let enabled =
-            screen.reachable && !app.busy && saved.is_some_and(|saved| !saved.bindings.is_empty());
-        ui.add_enabled_ui(enabled, |ui| {
-            egui::ComboBox::from_id_salt("scene-source")
-                .selected_text(
-                    current
-                        .map(|source| app.settings.label(source))
-                        .unwrap_or("Select input"),
-                )
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    for source in &app.settings.devices {
-                        if let Some(input) = saved.and_then(|saved| saved.input(source.id)) {
-                            if ui
-                                .selectable_label(
-                                    current == Some(source.id),
-                                    format!("{} · {}", source.name, input_name(input)),
-                                )
-                                .clicked()
-                            {
-                                requested = Some(source.id);
-                            }
-                        }
-                    }
-                });
-        });
-        if let Ok(input) = display.current {
-            ui.label(RichText::new(input_name(input)).color(MUTED));
-        } else {
-            ui.label(RichText::new("Input unreadable").color(MUTED));
-        }
-    });
-    requested
-}
-
-fn source_tile(ui: &mut egui::Ui, label: &str, kind: Icon, enabled: bool) -> egui::Response {
-    let font = FontId::proportional(15.0);
-    let label_galley = ui.painter().layout(
-        label.into(),
-        font,
-        if enabled { TEXT } else { MUTED },
-        148.0,
-    );
-    let (area, response) = ui.allocate_exact_size(
-        vec2((label_galley.size().x + 65.0).clamp(172.0, 222.0), 62.0),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    ui.painter().rect(
-        area,
-        9,
-        if response.hovered() && enabled {
-            CONTROL
-        } else {
-            PANEL
-        },
-        Stroke::new(1.0_f32, if response.has_focus() { ACCENT } else { LINE }),
-        StrokeKind::Inside,
-    );
-    paint_icon(
-        ui.painter(),
-        area.left_center() + vec2(28.0, 0.0),
-        kind,
-        if enabled { TEXT } else { MUTED },
-        26.0,
-    );
-    ui.painter().galley(
-        area.left_center() + vec2(52.0, -label_galley.size().y / 2.0),
-        label_galley,
-        TEXT,
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response.on_hover_text(if enabled {
-        "Switch all displays bound to this device"
-    } else {
-        "No reachable display is bound to this device"
-    })
 }
 
 fn settings(app: &mut App, ui: &mut egui::Ui) {
@@ -903,6 +509,7 @@ fn device_settings(app: &mut App, ui: &mut egui::Ui) {
             app.draft.usb_destination = None;
         }
         app.draft.layouts.remove(&id);
+        app.draft.presets.remove(&id);
     }
     settings_card().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -1239,49 +846,6 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str) {
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, label)
     });
-}
-
-fn display_name(screens: &[Screen], displays: &[crate::model::DesktopDisplay], id: &str) -> String {
-    screens
-        .iter()
-        .find(|screen| screen.monitor.desktop_id == id)
-        .map(|screen| screen.monitor.name.clone())
-        .or_else(|| {
-            displays
-                .iter()
-                .find(|display| display.position.id == id)
-                .map(|display| display.name.clone())
-        })
-        .unwrap_or_else(|| "Display".into())
-}
-
-fn snap(positions: &mut [Placement], index: usize, distance: i32) {
-    let current = &positions[index];
-    let mut best = None;
-    for (other_index, other) in positions.iter().enumerate() {
-        if other_index == index {
-            continue;
-        }
-        let max_x = other.x + other.width as i32;
-        let max_y = other.y + other.height as i32;
-        let w = current.width as i32;
-        let h = current.height as i32;
-        for candidate in [
-            (other.x - w, current.y.clamp(other.y - h + 1, max_y - 1)),
-            (max_x, current.y.clamp(other.y - h + 1, max_y - 1)),
-            (current.x.clamp(other.x - w + 1, max_x - 1), other.y - h),
-            (current.x.clamp(other.x - w + 1, max_x - 1), max_y),
-        ] {
-            let gap = (candidate.0 - current.x).abs() + (candidate.1 - current.y).abs();
-            if gap <= distance && best.is_none_or(|(_, closest)| gap < closest) {
-                best = Some((candidate, gap));
-            }
-        }
-    }
-    if let Some(((x, y), _)) = best {
-        positions[index].x = x;
-        positions[index].y = y;
-    }
 }
 
 fn confirm_test(app: &mut App, ctx: &egui::Context) {

@@ -15,6 +15,7 @@ pub struct Settings {
     pub shortcuts: [Option<DeviceId>; 2],
     pub usb_destination: Option<DeviceId>,
     pub layouts: BTreeMap<DeviceId, Vec<Placement>>,
+    pub presets: BTreeMap<DeviceId, BTreeMap<String, Vec<Placement>>>,
     pub restore_layout: bool,
     #[serde(skip_serializing)]
     laptop_name: Option<String>,
@@ -36,6 +37,7 @@ impl Default for Settings {
             shortcuts: [None; 2],
             usb_destination: None,
             layouts: BTreeMap::new(),
+            presets: BTreeMap::new(),
             restore_layout: false,
             laptop_name: None,
             pc_name: None,
@@ -285,5 +287,51 @@ mod tests {
         assert_eq!(saved.monitors["0"].input(console), None);
         assert_eq!(saved.monitors["3"].input(laptop), None);
         assert_eq!(saved.monitors["3"].input(console), Some(17));
+    }
+
+    #[test]
+    fn keeps_named_presets_per_device_and_loads_layouts_saved_before_rotation() {
+        use crate::model::Rotation;
+
+        let mut settings: Settings = serde_json::from_str(
+            r#"{
+            "layouts": {"1": [{"id":"one","x":0,"y":0,"width":1080,"height":1920}]}
+        }"#,
+        )
+        .unwrap();
+        let laptop = Computer::Laptop.device();
+        let desktop = Computer::Pc.device();
+        let original = settings.layouts[&laptop][0].clone();
+        assert_eq!(original.rotation, None);
+        let portrait = Placement {
+            rotation: Some(Rotation::Left),
+            ..original
+        };
+        settings
+            .presets
+            .entry(laptop)
+            .or_default()
+            .insert("Work".into(), vec![portrait.clone()]);
+        settings
+            .presets
+            .entry(laptop)
+            .or_default()
+            .insert("Gaming".into(), vec![portrait.clone()]);
+        settings.presets.entry(desktop).or_default().insert(
+            "Work".into(),
+            vec![Placement {
+                id: "other".into(),
+                ..portrait.clone()
+            }],
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        settings.save(&path).unwrap();
+        let saved = Settings::load(&path, None).unwrap();
+        assert_eq!(saved.presets[&laptop].len(), 2);
+        assert_eq!(saved.presets[&laptop]["Work"], [portrait]);
+        assert_eq!(saved.presets[&desktop]["Work"][0].id, "other");
+        assert_eq!(saved.layouts[&laptop][0].rotation, None);
     }
 }
