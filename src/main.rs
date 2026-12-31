@@ -7,6 +7,7 @@ mod desktop;
 mod model;
 mod photos;
 mod platform;
+mod scene;
 mod ui;
 mod usb;
 
@@ -132,8 +133,9 @@ fn run() -> Result<(), String> {
     let icon = icon_data();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 670.0])
-            .with_min_inner_size([550.0, 420.0])
+            .with_inner_size([1030.0, 750.0])
+            .with_min_inner_size([570.0, 440.0])
+            .with_decorations(false)
             .with_icon(icon.clone()),
         centered: true,
         ..Default::default()

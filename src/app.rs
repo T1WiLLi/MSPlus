@@ -29,7 +29,6 @@ pub struct Screen {
 pub enum Page {
     #[default]
     Desk,
-    Arrangement,
     Settings,
 }
 
@@ -44,6 +43,7 @@ pub struct App {
     pub settings: Settings,
     pub screens: Vec<Screen>,
     pub textures: BTreeMap<String, egui::TextureHandle>,
+    pub screen_uv: BTreeMap<String, [[f32; 2]; 4]>,
     pub status: String,
     pub warning: Option<String>,
     pub busy: bool,
@@ -114,6 +114,7 @@ impl App {
             settings,
             screens: Vec::new(),
             textures: BTreeMap::new(),
+            screen_uv: BTreeMap::new(),
             status: "Detecting monitors…".into(),
             warning: warning.or(desktop_warning),
             busy: false,
@@ -260,9 +261,6 @@ impl App {
     pub fn open_page(&mut self, page: Page) {
         if self.page == page || self.layout_preview.is_some() {
             return;
-        }
-        if page == Page::Arrangement {
-            self.reload_arrangement();
         }
         self.page = page;
     }
@@ -968,6 +966,8 @@ impl App {
                 .is_some_and(|(_, requested)| requested);
             match photo.image {
                 Ok(image) => {
+                    self.screen_uv
+                        .insert(photo.model.clone(), photos::screen_uv(&image));
                     let pixels = egui::ColorImage::from_rgba_unmultiplied(
                         [image.width() as usize, image.height() as usize],
                         image.as_raw(),
@@ -1003,6 +1003,14 @@ impl App {
         }
         self.exiting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    pub fn close_window(&mut self, ctx: &egui::Context) {
+        if self.layout_preview.is_some() || self.testing || !self.desktop.has_tray() {
+            self.exit(ctx);
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
     }
 }
 

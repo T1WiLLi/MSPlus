@@ -163,6 +163,59 @@ fn file_stem(model: &str) -> String {
     format!("_{clean}").trim_end_matches(' ').to_owned()
 }
 
+/// Samples the screen from a cutout product photo, leaving the stand out of
+/// the texture. The two vertical edges can differ on angled product shots.
+pub fn screen_uv(photo: &RgbaImage) -> [[f32; 2]; 4] {
+    let (width, height) = photo.dimensions();
+    let opaque = photo.pixels().all(|pixel| pixel[3] > 230);
+    if width < 16 || height < 16 || opaque {
+        return [[0.04, 0.04], [0.96, 0.04], [0.96, 0.82], [0.04, 0.82]];
+    }
+    let panel = (0..height * 4 / 5)
+        .filter_map(|y| {
+            let opaque = |x| photo.get_pixel(x, y)[3] > 190;
+            let left = (0..width).find(|&x| opaque(x))?;
+            let right = (left..width).rfind(|&x| opaque(x))?;
+            Some((left, right))
+        })
+        .max_by_key(|&(left, right)| right - left);
+    let Some((left, right)) = panel else {
+        return [[0.04, 0.04], [0.96, 0.04], [0.96, 0.82], [0.04, 0.82]];
+    };
+    let margin = ((right - left) / 24).max(1);
+    let edge = |column: u32| {
+        let above = (0..height)
+            .find(|&y| photo.get_pixel(column, y)[3] > 170)
+            .unwrap_or(0);
+        let mut below = above;
+        for y in above..height {
+            if photo.get_pixel(column, y)[3] > 170 {
+                below = y;
+            } else if y - below >= 6 {
+                break;
+            }
+        }
+        let span = below.saturating_sub(above);
+        let x = column as f32 / width as f32;
+        (
+            [x, (above + (span / 38).max(1)) as f32 / height as f32],
+            [
+                x,
+                below.saturating_sub((span / 16).max(1)) as f32 / height as f32,
+            ],
+        )
+    };
+    let (top_left, bottom_left) = edge((left + margin).min(right));
+    let (top_right, bottom_right) = edge(right.saturating_sub(margin).max(left));
+    let (top_left, top_right, bottom_left, bottom_right) =
+        if bottom_left[1] - top_left[1] > 0.2 && bottom_right[1] - top_right[1] > 0.2 {
+            (top_left, top_right, bottom_left, bottom_right)
+        } else {
+            ([0.04, 0.07], [0.96, 0.07], [0.04, 0.74], [0.96, 0.74])
+        };
+    [top_left, top_right, bottom_right, bottom_left]
+}
+
 fn remove_background(photo: &mut RgbaImage) {
     use std::collections::VecDeque;
     let (width, height) = photo.dimensions();

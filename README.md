@@ -15,7 +15,7 @@ In **Settings > Display bindings**, pick a monitor and choose a port or leave a 
 
 Use a display’s source menu to switch it individually, or choose a device under **Switch all bound displays**. In **Settings > Devices**, assign either shortcut to any device. Windows uses **Ctrl + Left Alt + 1/2** and macOS uses **Control + Option + 1/2**. Closing the window sends MSPlus to the tray or menu bar when available. Choose **Exit** there to quit.
 
-Open **Arrangement** to see the desktop positions reported by Windows or macOS, including any built-in display. Drag a display or enter coordinates, then choose **Apply arrangement**. You have 15 seconds to keep the change. The app can restore the saved arrangement for this computer when the same displays return if you enable that option in **Settings > General**. Run MSPlus on each computer to manage its own arrangement.
+The **Desk** shows the desktop positions and orientations reported by Windows or macOS on a 3D desk. Select a display to switch its input. Drag the scene to orbit. To edit the OS layout, choose **Arrange displays**, drag a display or enter coordinates, then choose **Apply arrangement**. You have 15 seconds to keep the change. **Settings** can restore this computer’s saved arrangement when the same displays return. Run MSPlus on each computer to manage its own arrangement.
 
 To follow a USB switch, select what should happen when the USB devices leave in **Settings > General**, enable USB following, and save. Press the physical button when prompted to learn the switch. Repeat on the other computer and set **This computer** on each installation. Start at login is optional.
 
@@ -45,8 +45,8 @@ Windows and macOS are the native targets for monitor control. WSL or Docker can 
 
 ## Releases
 
-[Build and release](.github/workflows/build-release.yml) builds a portable Windows executable and a universal macOS disk image. Pull requests and pushes to `main` provide both packages as Actions artifacts.
+[Release MSPlus](.github/workflows/build-release.yml) builds a portable Windows executable and a universal macOS disk image. The workflow runs only when dispatched by a maintainer.
 
-For a release, update the version in `Cargo.toml` and regenerate `Cargo.lock`. Once that commit is on `main`, push a matching tag such as `v0.2.0`. After both builds pass, Actions attaches the packages to a **draft GitHub release**. Review the draft and publish it from GitHub.
+For a release, update the version in `Cargo.toml` and regenerate `Cargo.lock`. Once that commit is on `main`, push a matching tag such as `v0.2.0`. Open **Actions > Release MSPlus > Run workflow**, select `main` and enter the tag. The workflow builds the tagged commit and attaches both packages to a **draft GitHub release** for review.
 
 Windows builds currently ship without Authenticode signing. macOS builds use ad-hoc signing by default. To enable Developer ID signing and notarization for tagged builds, configure the repository secrets `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, and `APPLE_APP_PASSWORD`.
