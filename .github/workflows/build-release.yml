@@ -1,21 +1,62 @@
-name: Build and release
+name: Release MSPlus
 
 on:
-  pull_request:
-  push:
-    branches: [main]
-    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag on main (for example, v0.2.0)
+        type: string
+        required: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
 jobs:
+  version:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      commit: ${{ steps.version.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Resolve the tagged source
+        id: version
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "::error::Run the release workflow from main."
+            exit 1
+          fi
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+.-][0-9A-Za-z]+)*$ ]]; then
+            echo "::error::Enter a version tag such as v0.2.0."
+            exit 1
+          fi
+          commit="$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")"
+          git merge-base --is-ancestor "$commit" origin/main
+          version="$(git show "$commit:Cargo.toml" | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["package"]["version"])')"
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            echo "::error::The version on the tagged commit is $version."
+            exit 1
+          fi
+          echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   windows:
     name: Windows x64
+    needs: version
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.version.outputs.commit }}
       - name: Verify and build
         shell: pwsh
         run: |
@@ -34,11 +75,14 @@ jobs:
 
   macos:
     name: macOS universal
+    needs: version
     runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: '11.0'
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.version.outputs.commit }}
       - name: Verify and build
         run: |
           rustup update stable --no-self-update
@@ -47,7 +91,6 @@ jobs:
           cargo +stable build --locked --release --target aarch64-apple-darwin
           cargo +stable build --locked --release --target x86_64-apple-darwin
       - name: Import Apple Developer ID
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -67,10 +110,10 @@ jobs:
           echo "APPLE_SIGNING_ENABLED=true" >> "$GITHUB_ENV"
       - name: Package and verify disk image
         env:
-          APPLE_SIGNING_IDENTITY: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_SIGNING_IDENTITY || '' }}
-          APPLE_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_ID || '' }}
-          APPLE_TEAM_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_APP_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_APP_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: bash scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -80,8 +123,7 @@ jobs:
 
   release:
     name: Prepare GitHub release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, macos]
+    needs: [version, windows, macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -93,24 +135,24 @@ jobs:
         with:
           path: release-files
           merge-multiple: true
-      - name: Validate tag and prepare draft
+      - name: Prepare draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
         run: |
-          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Tag must be v$version to match Cargo.toml."
+          if [[ "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")" != "$RELEASE_COMMIT" ]]; then
+            echo "::error::The release tag changed after the builds started."
             exit 1
           fi
-          git merge-base --is-ancestor HEAD origin/main
           files=(release-files/MSPlus-windows-x64.exe release-files/MSPlus-macos-universal.dmg)
           for file in "${files[@]}"; do test -s "$file"; done
-          if draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+          if draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
             if [[ "$draft" != "true" ]]; then
               echo "::error::This release is already published."
               exit 1
             fi
-            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+            gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "${files[@]}" --verify-tag --draft --generate-notes --title "MSPlus $version"
+            gh release create "$RELEASE_TAG" "${files[@]}" --verify-tag --draft --generate-notes --title "MSPlus ${RELEASE_TAG#v}"
           fi
