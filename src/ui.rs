@@ -849,17 +849,19 @@ fn settings_title(ui: &mut egui::Ui, icon: Icon, title: &str) {
 fn device_settings(app: &mut App, ui: &mut egui::Ui) {
     let mut remove = None;
     settings_card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         settings_title(ui, Icon::Laptop, "Connected devices");
         ui.label(
             RichText::new("Add the computers and other devices connected to your displays.")
                 .color(MUTED),
         );
+        let name_width = (ui.available_width() - 202.0).clamp(74.0, 245.0);
         for source in &mut app.draft.devices {
             ui.push_id(source.id, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut source.name)
-                            .desired_width((ui.available_width() - 158.0).max(86.0))
+                            .desired_width(name_width)
                             .hint_text("Device name"),
                     );
                     ui.radio_value(&mut app.draft.local, Some(source.id), "This computer");
@@ -903,6 +905,7 @@ fn device_settings(app: &mut App, ui: &mut egui::Ui) {
         app.draft.layouts.remove(&id);
     }
     settings_card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         settings_title(ui, Icon::Keyboard, "Global shortcuts");
         let modifier = if cfg!(target_os = "macos") {
             "Option"
@@ -940,6 +943,7 @@ fn device_settings(app: &mut App, ui: &mut egui::Ui) {
 
 fn binding_settings(app: &mut App, ui: &mut egui::Ui) {
     settings_card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         settings_title(ui, Icon::Display, "Display bindings");
         ui.label(RichText::new("Choose an input for each device on each display.").color(MUTED));
         binding_controls(app, ui);
@@ -998,12 +1002,10 @@ fn binding_controls(app: &mut App, ui: &mut egui::Ui) {
         .expect("selected monitor exists");
     ui.separator();
     ui.vertical(|ui| {
+        let name_width = (ui.available_width() - 220.0).clamp(90.0, 290.0);
         ui.horizontal_wrapped(|ui| {
             ui.label("Display name");
-            ui.add(
-                egui::TextEdit::singleline(&mut monitor.name)
-                    .desired_width((ui.available_width() - 120.0).max(100.0)),
-            );
+            ui.add(egui::TextEdit::singleline(&mut monitor.name).desired_width(name_width));
             if model.is_some()
                 && ui
                     .add_enabled(
@@ -1019,11 +1021,14 @@ fn binding_controls(app: &mut App, ui: &mut egui::Ui) {
             let mut choice = monitor.input(source.id);
             ui.push_id(source.id, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add_sized(
+                    ui.allocate_ui_with_layout(
                         vec2(94.0, ui.spacing().interact_size.y),
-                        egui::Label::new(&source.name).truncate(),
-                    )
-                    .on_hover_text(&source.name);
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(&source.name).truncate())
+                                .on_hover_text(&source.name);
+                        },
+                    );
                     let available: Vec<_> = monitor
                         .inputs
                         .iter()
@@ -1149,6 +1154,7 @@ fn source_choice(
 
 fn general_settings(app: &mut App, ui: &mut egui::Ui) {
     settings_card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         settings_title(ui, Icon::Preferences, "Application & preferences");
         ui.add_enabled_ui(!app.dry_run, |ui| {
             toggle(ui, &mut app.startup_draft, "Start at login")
@@ -1157,10 +1163,11 @@ fn general_settings(app: &mut App, ui: &mut egui::Ui) {
         toggle(
             ui,
             &mut app.draft.restore_layout,
-            "Restore this computer’s saved arrangement when its displays return",
+            "Restore saved arrangement when displays return",
         );
     });
     settings_card().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         settings_title(ui, Icon::Usb, "USB switch");
         toggle(
             ui,
