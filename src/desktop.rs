@@ -143,8 +143,8 @@ fn create_tray(
     };
     let menu = Menu::new();
     let open = MenuItem::new("Open MSPlus", true, None);
-    let laptop = MenuItem::new("Switch to laptop", true, None);
-    let pc = MenuItem::new("Switch to PC", true, None);
+    let laptop = MenuItem::new("Switch to device shortcut 1", true, None);
+    let pc = MenuItem::new("Switch to device shortcut 2", true, None);
     let exit = MenuItem::new("Exit", true, None);
     menu.append_items(&[&open, &laptop, &pc, &PredefinedMenuItem::separator(), &exit])
         .map_err(|err| err.to_string())?;

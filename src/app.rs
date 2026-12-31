@@ -1,8 +1,11 @@
 use crate::{
     config::Settings,
-    ddc::{self, Command, Outcome},
+    ddc::{self, Command, LayoutOperation, Outcome},
     desktop::{Action, Desktop},
-    model::{Computer, Monitor, MonitorSettings},
+    model::{
+        layout_matches, validate_layout, DesktopDisplay, DeviceId, Monitor, MonitorSettings,
+        Placement,
+    },
     photos::{self, PhotoRequest, PhotoResult},
     platform, ui,
     usb::{self, Activity, UsbSwitch},
@@ -22,6 +25,20 @@ pub struct Screen {
     pub reachable: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Page {
+    #[default]
+    Desk,
+    Arrangement,
+    Settings,
+}
+
+pub struct LayoutPreview {
+    pub before: Vec<Placement>,
+    pub requested: Vec<Placement>,
+    pub deadline: Option<Instant>,
+}
+
 pub struct App {
     pub dry_run: bool,
     pub settings: Settings,
@@ -30,11 +47,16 @@ pub struct App {
     pub status: String,
     pub warning: Option<String>,
     pub busy: bool,
-    pub editing: bool,
+    pub foreground_work: bool,
+    pub page: Page,
+    pub displays: Vec<DesktopDisplay>,
+    pub arrangement: Vec<Placement>,
+    pub layout_preview: Option<LayoutPreview>,
+    pub desktop_error: Option<String>,
     pub draft: Settings,
     pub startup: bool,
     pub startup_draft: bool,
-    pub confirm_test: Option<String>,
+    pub confirm_test: Option<(String, DeviceId)>,
     pub usb_learning: bool,
     desktop: Desktop,
     settings_path: PathBuf,
@@ -52,12 +74,12 @@ pub struct App {
     photo_pending: Option<(String, bool)>,
     next_scan: Instant,
     next_usb: Instant,
-    queued_switch: Option<(Computer, bool)>,
+    queued_switch: Option<(DeviceId, bool)>,
     ignore_hands_off_until: Instant,
     minimized: bool,
     exiting: bool,
     testing: bool,
-    inferred_home: Option<Computer>,
+    last_topology: Option<Vec<Placement>>,
 }
 
 impl App {
@@ -95,7 +117,12 @@ impl App {
             status: "Detecting monitors…".into(),
             warning: warning.or(desktop_warning),
             busy: false,
-            editing: false,
+            foreground_work: false,
+            page: Page::Desk,
+            displays: Vec::new(),
+            arrangement: Vec::new(),
+            layout_preview: None,
+            desktop_error: None,
             startup,
             startup_draft: startup,
             confirm_test: None,
@@ -121,15 +148,17 @@ impl App {
             minimized: options.minimized,
             exiting: false,
             testing: false,
-            inferred_home: None,
+            last_topology: None,
         };
         app.scan(true, false);
         app
     }
 
     fn submit(&mut self, command: Command) {
+        let foreground_work = !matches!(&command, Command::Scan { manual: false, .. });
         if self.commands.send(command).is_ok() {
             self.busy = true;
+            self.foreground_work = foreground_work;
         } else {
             self.warning = Some("Monitor worker stopped. Restart MSPlus.".into());
         }
@@ -154,14 +183,31 @@ impl App {
         });
     }
 
-    pub fn this_computer(&self) -> Computer {
-        self.settings
-            .this_computer
-            .or(self.inferred_home)
-            .unwrap_or(Computer::Laptop)
+    pub fn this_computer(&self) -> Option<DeviceId> {
+        self.settings.local
     }
 
-    pub fn switch(&mut self, side: Computer, id: Option<&str>, hands_off: bool) {
+    pub fn desktop_has(&self, monitor: &Monitor) -> bool {
+        self.displays
+            .iter()
+            .any(|display| display.position.id == monitor.desktop_id)
+    }
+
+    pub fn active_source(&self, screen: &Screen) -> Option<DeviceId> {
+        let current = screen.monitor.current.as_ref().ok().copied()?;
+        self.settings.monitors.get(&screen.monitor.id)?.active(
+            current,
+            self.this_computer(),
+            screen.reachable && self.desktop_has(&screen.monitor),
+        )
+    }
+
+    pub fn switch(&mut self, side: DeviceId, id: Option<&str>, hands_off: bool) {
+        if !self.settings.devices.iter().any(|source| source.id == side)
+            || self.layout_preview.is_some()
+        {
+            return;
+        }
         if self.busy {
             if id.is_none() {
                 self.queued_switch = Some((side, hands_off));
@@ -173,68 +219,118 @@ impl App {
             .iter()
             .filter(|screen| screen.reachable && id.is_none_or(|id| screen.monitor.id == id))
             .filter_map(|screen| {
-                let settings = self.settings.monitors.get(&screen.monitor.id)?;
-                Some((screen.monitor.id.clone(), settings.input(side)))
+                Some((
+                    screen.monitor.id.clone(),
+                    self.settings
+                        .monitors
+                        .get(&screen.monitor.id)?
+                        .input(side)?,
+                ))
             })
             .collect();
         if targets.is_empty() {
-            self.status = "No reachable monitor to switch".into();
+            self.status = "No reachable display has a binding for that device.".into();
             return;
         }
-        let prefix = if hands_off {
-            "Hands-off detected · "
-        } else {
-            ""
-        };
+        let prefix = if hands_off { "USB switch · " } else { "" };
         self.status = format!("{prefix}Switching to {}…", self.settings.label(side));
         self.submit(Command::Switch { side, targets });
     }
 
-    pub fn start_test(&mut self, id: String) {
-        if self.busy {
+    pub fn start_test(&mut self, id: String, away: DeviceId) {
+        if self.busy || self.layout_preview.is_some() {
             return;
         }
         let Some(settings) = self.settings.monitors.get(&id) else {
             return;
         };
-        let side = self.this_computer();
-        let (home, away) = (settings.input(side), settings.input(side.other()));
+        let Some((home, away)) = self
+            .this_computer()
+            .and_then(|home| settings.input(home))
+            .zip(settings.input(away))
+        else {
+            self.warning = Some("Bind this display to both devices before testing.".into());
+            return;
+        };
         self.status = format!("Testing {}…", settings.name);
         self.submit(Command::Test { id, home, away });
         self.testing = self.busy;
     }
 
-    pub fn begin_settings(&mut self) {
-        self.draft = self.settings.clone();
-        self.startup_draft = self.startup;
-        self.editing = true;
+    pub fn open_page(&mut self, page: Page) {
+        if self.page == page || self.layout_preview.is_some() {
+            return;
+        }
+        if page == Page::Arrangement {
+            self.reload_arrangement();
+        }
+        self.page = page;
     }
 
     pub fn save_settings(&mut self, startup: bool) {
-        if self.draft.laptop_name.trim().is_empty() || self.draft.pc_name.trim().is_empty() {
-            self.warning = Some("Enter a name for both computers.".into());
+        let valid_device = |candidate| {
+            self.draft
+                .devices
+                .iter()
+                .any(|source| source.id == candidate)
+        };
+        if self.draft.devices.is_empty()
+            || self
+                .draft
+                .devices
+                .iter()
+                .any(|source| source.name.trim().is_empty())
+            || self.draft.local.is_none_or(|id| !valid_device(id))
+        {
+            self.warning = Some("Name your devices and select which one is this computer.".into());
             return;
         }
-        if self.draft.monitors.values().any(|monitor| {
-            monitor.laptop == monitor.pc
-                || monitor.laptop == 0
-                || monitor.pc == 0
-                || monitor.name.trim().is_empty()
-        }) {
-            self.warning = Some(
-                "Give each monitor a name and two different input numbers between 1 and 255."
-                    .into(),
-            );
+        let mut names = BTreeSet::new();
+        if self
+            .draft
+            .devices
+            .iter()
+            .any(|source| !names.insert(source.name.trim().to_lowercase()))
+        {
+            self.warning = Some("Give each device a distinct name.".into());
+            return;
+        }
+        if self.draft.follow_usb
+            && self
+                .draft
+                .usb_destination
+                .is_none_or(|id| !valid_device(id) || Some(id) == self.draft.local)
+        {
+            self.warning =
+                Some("Select the device that should take over when the USB switch leaves.".into());
             return;
         }
         for (id, monitor) in &mut self.draft.monitors {
+            let mut inputs = BTreeSet::new();
+            if monitor.name.trim().is_empty()
+                || monitor
+                    .bindings
+                    .values()
+                    .any(|&input| input == 0 || !inputs.insert(input))
+            {
+                self.warning = Some(format!(
+                    "{} needs a name and a distinct port number for each device.",
+                    monitor.name
+                ));
+                return;
+            }
             if self
                 .settings
                 .monitors
                 .get(id)
-                .is_some_and(|old| (old.pc, old.laptop) != (monitor.pc, monitor.laptop))
+                .is_some_and(|old| old.bindings != monitor.bindings)
             {
                 monitor.can_return = None;
+            }
+            if monitor.learned_local.is_some_and(|(local, input)| {
+                Some(local) != self.draft.local || monitor.input(local) != Some(input)
+            }) {
+                monitor.learned_local = None;
             }
         }
         if !self.dry_run && self.startup != startup {
@@ -248,9 +344,10 @@ impl App {
             self.warning = Some(format!("Could not save settings: {err}"));
             return;
         }
-        let usb_changed = self.settings.this_computer != self.draft.this_computer
-            || self.settings.follow_usb != self.draft.follow_usb;
-        if usb_changed {
+        if self.settings.local != self.draft.local
+            || self.settings.follow_usb != self.draft.follow_usb
+            || self.settings.usb_destination != self.draft.usb_destination
+        {
             self.usb.reset_presence();
         }
         if self.settings.web_photos != self.draft.web_photos {
@@ -258,11 +355,95 @@ impl App {
         }
         let learn = self.draft.follow_usb && self.draft.usb_ids.is_empty();
         self.settings = self.draft.clone();
-        self.editing = false;
         self.warning = None;
-        self.status = "Settings saved".into();
+        self.status = "Settings saved.".into();
         if learn {
             self.learn_usb();
+        }
+    }
+
+    pub fn reload_arrangement(&mut self) {
+        self.arrangement = self
+            .displays
+            .iter()
+            .map(|display| display.position.clone())
+            .collect();
+    }
+
+    pub fn preview_arrangement(&mut self) {
+        if self.busy || self.layout_preview.is_some() {
+            return;
+        }
+        if !layout_matches(&self.arrangement, &self.displays) {
+            self.warning = Some(
+                "The display set has changed or is mirrored. Reload the live arrangement.".into(),
+            );
+            return;
+        }
+        if let Err(err) = validate_layout(&self.arrangement) {
+            self.warning = Some(err);
+            return;
+        }
+        if self.dry_run {
+            self.status = "Dry run · arrangement validated.".into();
+            return;
+        }
+        let before = self
+            .displays
+            .iter()
+            .map(|display| display.position.clone())
+            .collect();
+        self.layout_preview = Some(LayoutPreview {
+            before,
+            requested: self.arrangement.clone(),
+            deadline: None,
+        });
+        self.warning = None;
+        self.status = "Applying a temporary arrangement…".into();
+        self.submit(Command::Layout {
+            positions: self.arrangement.clone(),
+            persist: false,
+            operation: LayoutOperation::Preview,
+        });
+        if !self.busy {
+            self.layout_preview = None;
+        }
+    }
+
+    pub fn finish_arrangement(&mut self, keep: bool) {
+        if self.busy {
+            return;
+        }
+        let Some(preview) = &self.layout_preview else {
+            return;
+        };
+        let (positions, operation) = if keep {
+            (preview.requested.clone(), LayoutOperation::Keep)
+        } else {
+            (preview.before.clone(), LayoutOperation::Revert)
+        };
+        self.submit(Command::Layout {
+            positions,
+            persist: keep,
+            operation,
+        });
+    }
+
+    pub fn load_saved_arrangement(&mut self) {
+        if let Some(saved) = self
+            .settings
+            .local
+            .and_then(|id| self.settings.layouts.get(&id))
+        {
+            self.arrangement.clone_from(saved);
+        }
+    }
+
+    pub fn auto_configure(&mut self) {
+        if self.settings.local.is_none() {
+            self.warning = Some("Select this computer in Settings before auto-configuring.".into());
+        } else {
+            self.scan(true, true);
         }
     }
 
@@ -309,7 +490,7 @@ impl App {
         }
         if ctx.input(|input| input.viewport().close_requested())
             && !self.exiting
-            && (self.desktop.has_tray() || self.testing)
+            && (self.desktop.has_tray() || self.testing || self.layout_preview.is_some())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.desktop.has_tray() {
@@ -322,15 +503,29 @@ impl App {
         while let Ok(action) = self.desktop.events.try_recv() {
             match action {
                 Action::Open => show_window(ctx),
-                Action::Switch(side) => self.switch(side, None, false),
+                Action::Switch(side) => {
+                    if let Some(id) = self.settings.shortcuts[side.slot()] {
+                        self.switch(id, None, false);
+                    }
+                }
                 Action::Exit => self.exit(ctx),
             }
         }
         while let Ok(outcome) = self.outcomes.try_recv() {
             self.busy = false;
+            self.foreground_work = false;
             self.handle_outcome(outcome, now);
         }
-        if !self.busy {
+        if !self.busy
+            && self
+                .layout_preview
+                .as_ref()
+                .and_then(|preview| preview.deadline)
+                .is_some_and(|deadline| now >= deadline)
+        {
+            self.finish_arrangement(false);
+        }
+        if !self.busy && self.layout_preview.is_none() {
             if let Some((side, hands_off)) = self.queued_switch.take() {
                 self.switch(side, None, hands_off);
             } else if now >= self.next_scan {
@@ -348,14 +543,37 @@ impl App {
                 manual,
                 reset,
                 monitors,
-            } => match monitors {
-                Ok(monitors) => self.update_screens(monitors, manual, reset, now),
-                Err(err) => {
-                    self.status = format!("Could not detect monitors: {err}");
+                desktop,
+            } => {
+                match desktop {
+                    Ok(desktop) => {
+                        self.desktop_error = None;
+                        self.displays = desktop;
+                        if self.arrangement.is_empty() {
+                            self.reload_arrangement();
+                        }
+                    }
+                    Err(err) => {
+                        self.desktop_error = Some(err);
+                        self.displays.clear();
+                    }
                 }
-            },
+                match monitors {
+                    Ok(monitors) => self.update_screens(monitors, manual, reset, now),
+                    Err(err) => {
+                        self.status = format!("Could not detect monitors: {err}");
+                    }
+                }
+                self.maybe_restore_layout();
+            }
             Outcome::Switch { side, results } => {
                 self.ignore_hands_off_until = now + Duration::from_secs(7);
+                if !self.dry_run
+                    && Some(side) == self.settings.local
+                    && results.iter().any(|result| result.result.is_ok())
+                {
+                    self.last_topology = None;
+                }
                 let mut details = Vec::new();
                 let total = results.len();
                 for entry in results {
@@ -378,7 +596,7 @@ impl App {
                                 .settings
                                 .monitors
                                 .get(&entry.id)
-                                .is_some_and(|settings| settings.input(side) != input)
+                                .is_some_and(|settings| settings.input(side) != Some(input))
                             {
                                 details.push(format!("{name}: still reports input {input}"));
                             }
@@ -422,28 +640,101 @@ impl App {
                     }
                 }
             }
+            Outcome::Layout { operation, result } => self.layout_outcome(operation, result, now),
         }
     }
 
-    fn update_screens(&mut self, monitors: Vec<Monitor>, manual: bool, reset: bool, now: Instant) {
-        if self.inferred_home.is_none() {
-            self.inferred_home = monitors
-                .iter()
-                .filter_map(|monitor| monitor.connection)
-                .max_by_key(|&side| side == Computer::Pc);
+    fn maybe_restore_layout(&mut self) {
+        let mut topology: Vec<_> = self
+            .displays
+            .iter()
+            .map(|display| Placement {
+                x: 0,
+                y: 0,
+                ..display.position.clone()
+            })
+            .collect();
+        topology.sort_by(|a, b| a.id.cmp(&b.id));
+        if self.last_topology.as_ref() == Some(&topology) {
+            return;
         }
+        self.last_topology = Some(topology);
+        if !self.settings.restore_layout
+            || self.dry_run
+            || self.layout_preview.is_some()
+            || self.busy
+        {
+            return;
+        }
+        if let Some(positions) = self
+            .settings
+            .local
+            .and_then(|id| self.settings.layouts.get(&id))
+        {
+            if layout_matches(positions, &self.displays)
+                && self
+                    .displays
+                    .iter()
+                    .any(|d| !positions.contains(&d.position))
+            {
+                self.submit(Command::Layout {
+                    positions: positions.clone(),
+                    persist: false,
+                    operation: LayoutOperation::Restore,
+                });
+            }
+        }
+    }
+
+    fn layout_outcome(
+        &mut self,
+        operation: LayoutOperation,
+        result: Result<(), String>,
+        now: Instant,
+    ) {
+        if let Err(err) = result {
+            self.warning = Some(format!("Could not change the arrangement: {err}"));
+            if operation != LayoutOperation::Keep {
+                self.layout_preview = None;
+            }
+            self.next_scan = now;
+            return;
+        }
+        match operation {
+            LayoutOperation::Preview => {
+                if let Some(preview) = &mut self.layout_preview {
+                    preview.deadline = Some(now + Duration::from_secs(15));
+                }
+                self.status = "Temporary arrangement applied.".into();
+            }
+            LayoutOperation::Keep => {
+                if let Some(preview) = self.layout_preview.take() {
+                    if let Some(local) = self.settings.local {
+                        self.settings.layouts.insert(local, preview.requested);
+                        self.persist();
+                    }
+                }
+                self.status = "Arrangement saved for this computer.".into();
+            }
+            LayoutOperation::Revert => {
+                self.layout_preview = None;
+                self.status = "Previous arrangement restored.".into();
+            }
+            LayoutOperation::Restore => self.status = "Saved arrangement restored.".into(),
+        }
+        self.next_scan = now;
+    }
+
+    fn update_screens(&mut self, monitors: Vec<Monitor>, manual: bool, reset: bool, now: Instant) {
         let mut new_settings = false;
+        let mut mapped = 0;
+        let mut local_input_returned = false;
+        let initial = self.screens.is_empty();
         let mut hands_off = Vec::new();
         let mut old: Vec<_> = std::mem::take(&mut self.screens);
         for monitor in monitors {
-            if reset && monitor.current.is_ok() {
-                let settings = MonitorSettings::detect(&monitor);
-                self.settings
-                    .monitors
-                    .insert(monitor.id.clone(), settings.clone());
-                self.draft.monitors.insert(monitor.id.clone(), settings);
-                new_settings = true;
-            } else if !self.settings.monitors.contains_key(&monitor.id) {
+            let new_screen = !self.settings.monitors.contains_key(&monitor.id);
+            if new_screen {
                 let matching: Vec<_> = self
                     .settings
                     .monitors
@@ -475,11 +766,40 @@ impl App {
                     }
                 }
             }
+            let desktop_active = self.desktop_has(&monitor);
+            if let (Some(local), Ok(&input)) = (self.settings.local, monitor.current.as_ref()) {
+                if desktop_active && input != 0 {
+                    if let Some(settings) = self.settings.monitors.get_mut(&monitor.id) {
+                        if reset || ((initial || new_screen) && settings.learned_local.is_none()) {
+                            mapped += 1;
+                            if settings.learn(local, input) {
+                                self.draft
+                                    .monitors
+                                    .entry(monitor.id.clone())
+                                    .or_insert_with(|| settings.clone())
+                                    .learn(local, input);
+                                new_settings = true;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(index) = old
                 .iter()
                 .position(|screen| screen.monitor.id == monitor.id)
             {
                 let previous = old.remove(index);
+                if desktop_active && previous.monitor.current != monitor.current {
+                    local_input_returned |= self
+                        .settings
+                        .monitors
+                        .get(&monitor.id)
+                        .and_then(|settings| settings.learned_local)
+                        .is_some_and(|(device, input)| {
+                            Some(device) == self.settings.local
+                                && monitor.current.as_ref().ok() == Some(&input)
+                        });
+                }
                 if now >= self.ignore_hands_off_until
                     && previous.reachable
                     && previous.monitor.current.is_ok()
@@ -500,19 +820,73 @@ impl App {
             .iter()
             .filter(|screen| screen.monitor.current.is_err())
             .count();
-        self.screens.extend(old.into_iter().map(|screen| Screen {
-            reachable: false,
-            ..screen
-        }));
+        for screen in old {
+            if self
+                .screens
+                .iter()
+                .any(|new| new.monitor.desktop_id == screen.monitor.desktop_id)
+            {
+                continue;
+            }
+            if self
+                .displays
+                .iter()
+                .any(|display| display.position.id == screen.monitor.desktop_id)
+            {
+                self.screens.push(Screen {
+                    monitor: Monitor {
+                        current: Err("DDC/CI unavailable".into()),
+                        ..screen.monitor
+                    },
+                    reachable: false,
+                });
+            } else if !screen.monitor.id.starts_with("OS:") {
+                self.screens.push(Screen {
+                    reachable: false,
+                    ..screen
+                });
+            }
+        }
+        for display in &self.displays {
+            if self
+                .screens
+                .iter()
+                .any(|screen| screen.monitor.desktop_id == display.position.id)
+            {
+                continue;
+            }
+            self.screens.push(Screen {
+                monitor: Monitor {
+                    id: format!("OS:{}", display.position.id),
+                    desktop_id: display.position.id.clone(),
+                    name: display.name.clone(),
+                    model: display.name.clone(),
+                    serial: String::new(),
+                    x: display.position.x,
+                    current: Err("DDC/CI unavailable".into()),
+                    inputs: Vec::new(),
+                },
+                reachable: false,
+            });
+        }
         self.screens
             .sort_by_key(|screen| (screen.monitor.x, screen.monitor.id.clone()));
+        if local_input_returned {
+            self.last_topology = None;
+        }
         if manual {
-            self.status = if reachable == 0 {
+            self.status = if reset {
+                format!(
+                    "Auto-configure verified {mapped} local input(s) for {}.",
+                    self.settings
+                        .local
+                        .map(|id| self.settings.label(id))
+                        .unwrap_or("this computer")
+                )
+            } else if reachable == 0 {
                 "This computer sees no external monitor.".into()
             } else if unanswered != 0 {
                 format!("{unanswered} monitor(s) do not answer. Check that DDC/CI is enabled.")
-            } else if reset {
-                "Monitors detected and settings refreshed.".into()
             } else if self.settings.follow_usb {
                 "Ready. The monitors follow the USB switch.".into()
             } else {
@@ -536,35 +910,37 @@ impl App {
         if let Ok(result) = self.usb_reply.try_recv() {
             self.usb_pending = false;
             match result {
-                Ok(ids) => {
-                    match self
-                        .usb
-                        .sample(now, ids, &self.settings.usb_ids, self.this_computer())
-                    {
-                        Some(Activity::Learned(ids)) => {
-                            self.status = format!("USB switch learned · {} device(s)", ids.len());
-                            self.settings.usb_ids = ids.clone();
-                            self.draft.usb_ids = ids;
-                            self.settings.follow_usb = true;
-                            self.draft.follow_usb = true;
-                            self.persist();
-                        }
-                        Some(Activity::TimedOut) => {
-                            self.status = "No USB switch change seen in 30 seconds".into();
-                        }
-                        Some(Activity::Moved { side, arrived }) => {
-                            if self.settings.follow_usb {
-                                self.switch(side, None, true);
-                            } else {
-                                self.status = format!(
-                                    "Hands-off detected · USB switch {}",
-                                    if arrived { "arrived" } else { "disconnected" }
-                                );
-                            }
-                        }
-                        None => {}
+                Ok(ids) => match self.usb.sample(now, ids, &self.settings.usb_ids) {
+                    Some(Activity::Learned(ids)) => {
+                        self.status = format!("USB switch learned · {} device(s)", ids.len());
+                        self.settings.usb_ids = ids.clone();
+                        self.draft.usb_ids = ids;
+                        self.settings.follow_usb = true;
+                        self.draft.follow_usb = true;
+                        self.persist();
                     }
-                }
+                    Some(Activity::TimedOut) => {
+                        self.status = "No USB switch change seen in 30 seconds".into();
+                    }
+                    Some(Activity::Moved { arrived }) => {
+                        if self.settings.follow_usb {
+                            let target = if arrived {
+                                self.settings.local
+                            } else {
+                                self.settings.usb_destination
+                            };
+                            if let Some(target) = target {
+                                self.switch(target, None, true);
+                            }
+                        } else {
+                            self.status = format!(
+                                "Hands-off detected · USB switch {}",
+                                if arrived { "arrived" } else { "disconnected" }
+                            );
+                        }
+                    }
+                    None => {}
+                },
                 Err(err) => {
                     self.usb.reset_presence();
                     if self.usb.learning() {
@@ -616,6 +992,11 @@ impl App {
     }
 
     pub fn exit(&mut self, ctx: &egui::Context) {
+        if self.layout_preview.is_some() {
+            self.warning = Some("Keep or revert the display arrangement before exiting.".into());
+            show_window(ctx);
+            return;
+        }
         if self.testing {
             self.warning = Some("Wait for the return test to finish before exiting.".into());
             return;
@@ -629,7 +1010,13 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.tick(ctx, Instant::now());
         ui::show(self, ctx);
-        let mut next = (!self.busy).then_some(self.next_scan);
+        let mut next = if self.busy {
+            None
+        } else if let Some(preview) = &self.layout_preview {
+            preview.deadline
+        } else {
+            Some(self.next_scan)
+        };
         if !self.usb_pending && (self.usb.learning() || !self.settings.usb_ids.is_empty()) {
             next = Some(next.map_or(self.next_usb, |scan| scan.min(self.next_usb)));
         }

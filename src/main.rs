@@ -97,7 +97,7 @@ fn run() -> Result<(), String> {
     let data = config::directory(options.dry_run)?;
     fs::create_dir_all(&data).map_err(|err| err.to_string())?;
     let settings = data.join("settings.json");
-    let (settings_data, warning) =
+    let (mut settings_data, warning) =
         match config::Settings::load(&settings, options.legacy.as_deref()) {
             Ok(loaded) => (loaded, None),
             Err(err) if settings.is_file() => {
@@ -123,12 +123,17 @@ fn run() -> Result<(), String> {
                 Some(format!("Could not import settings: {err}")),
             ),
         };
+    let host = platform::host_name();
+    if settings_data.devices.is_empty() {
+        settings_data.upgrade(&host, platform::suggested_legacy());
+    } else {
+        settings_data.upgrade(&host, model::Computer::Pc);
+    }
     let icon = icon_data();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([664.0, 514.0])
-            .with_min_inner_size([560.0, 400.0])
-            .with_maximize_button(false)
+            .with_inner_size([900.0, 670.0])
+            .with_min_inner_size([550.0, 420.0])
             .with_icon(icon.clone()),
         centered: true,
         ..Default::default()

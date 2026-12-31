@@ -1,5 +1,5 @@
 use crate::{
-    model::{Computer, Monitor},
+    model::{DesktopDisplay, DeviceId, Monitor, Placement},
     platform::{self, Device, Devices},
 };
 use std::{
@@ -16,7 +16,7 @@ pub enum Command {
         reset: bool,
     },
     Switch {
-        side: Computer,
+        side: DeviceId,
         targets: Vec<(String, u8)>,
     },
     Test {
@@ -24,6 +24,19 @@ pub enum Command {
         home: u8,
         away: u8,
     },
+    Layout {
+        positions: Vec<Placement>,
+        persist: bool,
+        operation: LayoutOperation,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayoutOperation {
+    Preview,
+    Keep,
+    Revert,
+    Restore,
 }
 
 pub enum Outcome {
@@ -31,14 +44,19 @@ pub enum Outcome {
         manual: bool,
         reset: bool,
         monitors: Result<Vec<Monitor>, String>,
+        desktop: Result<Vec<DesktopDisplay>, String>,
     },
     Switch {
-        side: Computer,
+        side: DeviceId,
         results: Vec<SwitchResult>,
     },
     Test {
         id: String,
         result: Result<bool, String>,
+    },
+    Layout {
+        operation: LayoutOperation,
+        result: Result<(), String>,
     },
 }
 
@@ -64,6 +82,7 @@ pub fn worker(
                     manual,
                     reset,
                     monitors: scan(known, manual),
+                    desktop: platform::desktop_displays(),
                 },
                 Command::Switch { side, targets } => Outcome::Switch {
                     side,
@@ -73,6 +92,18 @@ pub fn worker(
                     let result = test_return(&id, home, away, dry_run);
                     Outcome::Test { id, result }
                 }
+                Command::Layout {
+                    positions,
+                    persist,
+                    operation,
+                } => Outcome::Layout {
+                    operation,
+                    result: if dry_run {
+                        Ok(())
+                    } else {
+                        platform::apply_positions(&positions, persist)
+                    },
+                },
             };
             if outcome_tx.send(result).is_err() {
                 break;
@@ -88,13 +119,6 @@ fn scan(known: BTreeSet<String>, refresh: bool) -> Result<Vec<Monitor>, String> 
     for mut device in platform::monitors(refresh)? {
         let mut monitor = device.info().clone();
         monitor.current = read(device.as_mut());
-        if monitor.connection.is_none() {
-            monitor.connection = monitor
-                .current
-                .as_ref()
-                .ok()
-                .and_then(|&input| platform::connection_from_input(input));
-        }
         if monitor.current.is_ok() && !known.contains(&monitor.id) {
             monitor.inputs = device.inputs();
         }
@@ -234,13 +258,13 @@ mod tests {
         let mut monitor = Simulated {
             monitor: Monitor {
                 id: "one".into(),
+                desktop_id: "one".into(),
                 name: "One".into(),
                 model: "One".into(),
                 serial: String::new(),
                 x: 0,
                 current: Ok(17),
                 inputs: vec![15, 17],
-                connection: Some(Computer::Pc),
             },
             writes: Vec::new(),
         };

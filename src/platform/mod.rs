@@ -1,4 +1,6 @@
-use crate::model::{Computer, Monitor};
+use crate::model::Monitor;
+#[cfg(not(any(windows, target_os = "macos")))]
+use crate::model::{Computer, DesktopDisplay, Placement};
 use std::collections::BTreeSet;
 
 #[cfg(windows)]
@@ -53,11 +55,30 @@ pub fn desktop_note() -> Option<&'static str> {
     None
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn connection_from_input(input: u8) -> Option<Computer> {
-    match input {
-        15 | 16 => Some(Computer::Laptop),
-        17 | 18 => Some(Computer::Pc),
-        _ => None,
-    }
+pub fn host_name() -> String {
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(windows))]
+    let name = std::process::Command::new("/bin/hostname")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    name.filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "This computer".into())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn desktop_displays() -> Result<Vec<DesktopDisplay>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn apply_positions(_: &[Placement], _: bool) -> Result<(), String> {
+    Err("Applying display arrangements requires Windows or macOS.".into())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn suggested_legacy() -> Computer {
+    Computer::Pc
 }

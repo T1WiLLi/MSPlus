@@ -1,5 +1,8 @@
 use super::{Device, Devices, UsbDevices};
-use crate::model::{capabilities_inputs, Computer, Monitor};
+use crate::model::{
+    capabilities_inputs, layout_matches, validate_layout, Computer, DesktopDisplay, Monitor,
+    Placement,
+};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -179,20 +182,14 @@ fn add_physical(
         result.push(Box::new(WindowsMonitor {
             handle: physical.hPhysicalMonitor,
             monitor: Monitor {
-                id: key,
+                id: key.clone(),
+                desktop_id: key,
                 model: details.name.clone(),
                 name: details.name.clone(),
                 serial: details.serial.clone(),
                 x,
                 current: Err("Input has not been read".into()),
                 inputs: Vec::new(),
-                connection: match details.technology {
-                    Some(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI) => Some(Computer::Pc),
-                    Some(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL) => {
-                        Some(Computer::Laptop)
-                    }
-                    _ => None,
-                },
             },
         }));
     }
@@ -226,46 +223,197 @@ fn display_devices(source: &[u16]) -> Vec<(String, String, String)> {
     devices
 }
 
+fn query_display_config(
+) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), String> {
+    for _ in 0..3 {
+        let (mut path_count, mut mode_count) = (0, 0);
+        check_config(unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+                as i32
+        })?;
+        if path_count == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut paths = vec![unsafe { zeroed::<DISPLAYCONFIG_PATH_INFO>() }; path_count as usize];
+        let mut modes = vec![unsafe { zeroed::<DISPLAYCONFIG_MODE_INFO>() }; mode_count as usize];
+        let result = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if result == 122 {
+            continue;
+        }
+        check_config(result as i32)?;
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        return Ok((paths, modes));
+    }
+    Err("The Windows display topology changed during detection.".into())
+}
+
+fn check_config(status: i32) -> Result<(), String> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status).to_string())
+    }
+}
+
+fn target_name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<DISPLAYCONFIG_TARGET_DEVICE_NAME> {
+    let target = path.targetInfo;
+    let mut name: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { zeroed() };
+    name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+        adapterId: target.adapterId,
+        id: target.id,
+    };
+    (unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } == 0).then_some(name)
+}
+
+fn display_id(interface: &str) -> String {
+    let fields: Vec<_> = interface.split('#').collect();
+    if fields.len() >= 3 {
+        format!(r"DISPLAY\{}\{}_0", fields[1], fields[2]).to_ascii_uppercase()
+    } else {
+        interface.to_ascii_uppercase()
+    }
+}
+
 fn active_display_paths() -> Vec<(String, DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY)> {
-    let mut path_count = 0;
-    let mut mode_count = 0;
-    if unsafe {
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-    } != 0
-    {
-        return Vec::new();
+    query_display_config()
+        .map(|(paths, _)| {
+            paths
+                .iter()
+                .filter_map(|path| {
+                    target_name(path).map(|name| {
+                        (
+                            wide(&name.monitorDevicePath),
+                            path.targetInfo.outputTechnology,
+                        )
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn describe_paths(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+) -> Vec<(usize, DesktopDisplay)> {
+    let mut counts = BTreeMap::new();
+    for path in paths {
+        *counts
+            .entry(unsafe { path.sourceInfo.Anonymous.modeInfoIdx })
+            .or_insert(0) += 1;
     }
-    let mut paths = vec![unsafe { zeroed::<DISPLAYCONFIG_PATH_INFO>() }; path_count as usize];
-    let mut modes = vec![unsafe { zeroed::<DISPLAYCONFIG_MODE_INFO>() }; mode_count as usize];
-    if unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            ptr::null_mut(),
-        )
-    } != 0
-    {
-        return Vec::new();
-    }
-    paths.truncate(path_count as usize);
     paths
-        .into_iter()
+        .iter()
         .filter_map(|path| {
-            let target = path.targetInfo;
-            let mut name: DISPLAYCONFIG_TARGET_DEVICE_NAME = unsafe { zeroed() };
-            name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-                adapterId: target.adapterId,
-                id: target.id,
-            };
-            (unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } == 0)
-                .then(|| (wide(&name.monitorDevicePath), target.outputTechnology))
+            let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            let mode = modes.get(index)?;
+            if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                return None;
+            }
+            let source = unsafe { mode.Anonymous.sourceMode };
+            let target = target_name(path);
+            let id = target
+                .as_ref()
+                .map(|name| display_id(&wide(&name.monitorDevicePath)))
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "WIN-{}-{}-{}",
+                        path.targetInfo.adapterId.HighPart,
+                        path.targetInfo.adapterId.LowPart,
+                        path.targetInfo.id
+                    )
+                });
+            let name = target
+                .as_ref()
+                .map(|name| wide(&name.monitorFriendlyDeviceName))
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| format!("Display {}", path.sourceInfo.id + 1));
+            Some((
+                index,
+                DesktopDisplay {
+                    position: Placement {
+                        id,
+                        x: source.position.x,
+                        y: source.position.y,
+                        width: source.width,
+                        height: source.height,
+                    },
+                    name,
+                    primary: source.position.x == 0 && source.position.y == 0,
+                    mirrored: counts[&(index as u32)] > 1,
+                },
+            ))
         })
         .collect()
+}
+
+pub fn desktop_displays() -> Result<Vec<DesktopDisplay>, String> {
+    let (paths, modes) = query_display_config()?;
+    Ok(describe_paths(&paths, &modes)
+        .into_iter()
+        .map(|(_, display)| display)
+        .collect())
+}
+
+pub fn apply_positions(layout: &[Placement], persist: bool) -> Result<(), String> {
+    validate_layout(layout)?;
+    let (paths, mut modes) = query_display_config()?;
+    let entries = describe_paths(&paths, &modes);
+    let displays: Vec<_> = entries.iter().map(|(_, display)| display.clone()).collect();
+    if entries.len() != paths.len() || !layout_matches(layout, &displays) {
+        return Err(
+            "The active Windows displays have changed or are mirrored. Reload the arrangement."
+                .into(),
+        );
+    }
+    for (index, display) in entries {
+        let p = layout
+            .iter()
+            .find(|p| p.id == display.position.id)
+            .expect("layout was matched");
+        let source = unsafe { &mut modes[index].Anonymous.sourceMode };
+        source.position.x = p.x;
+        source.position.y = p.y;
+    }
+    let set = |flags| unsafe {
+        SetDisplayConfig(
+            paths.len() as u32,
+            paths.as_ptr(),
+            modes.len() as u32,
+            modes.as_ptr(),
+            flags,
+        )
+    };
+    check_config(set(SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE))?;
+    check_config(set(SDC_USE_SUPPLIED_DISPLAY_CONFIG
+        | SDC_APPLY
+        | if persist { SDC_SAVE_TO_DATABASE } else { 0 }))
+}
+
+pub fn suggested_legacy() -> Computer {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status: SYSTEM_POWER_STATUS = unsafe { zeroed() };
+    if unsafe { GetSystemPowerStatus(&mut status) } != 0
+        && status.BatteryFlag & 128 == 0
+        && status.BatteryFlag != 255
+    {
+        Computer::Laptop
+    } else {
+        Computer::Pc
+    }
 }
 
 fn is_internal(technology: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> bool {

@@ -1,991 +1,964 @@
 use crate::{
-    app::App,
-    model::{input_name, Computer},
+    app::{App, Page, Screen},
+    model::{input_name, DeviceId, MonitorSettings, Placement},
     platform,
 };
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, FontFamily, FontId, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, Vec2,
+    self, pos2, vec2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
+use std::time::{Duration, Instant};
 
-const BACKGROUND: Color32 = Color32::from_rgb(15, 17, 24);
-const SURFACE: Color32 = Color32::from_rgb(30, 34, 48);
-const BORDER: Color32 = Color32::from_rgb(46, 52, 70);
-const TEXT: Color32 = Color32::from_rgb(236, 238, 242);
-const MUTED: Color32 = Color32::from_rgb(166, 172, 189);
-const BLUE: Color32 = Color32::from_rgb(76, 163, 255);
-const PURPLE: Color32 = Color32::from_rgb(183, 123, 255);
-const GREEN: Color32 = Color32::from_rgb(111, 211, 154);
-const RED: Color32 = Color32::from_rgb(255, 138, 132);
-const AMBER: Color32 = Color32::from_rgb(242, 192, 99);
+const BACKGROUND: Color32 = Color32::from_rgb(24, 26, 29);
+const PANEL: Color32 = Color32::from_rgb(32, 34, 38);
+const CONTROL: Color32 = Color32::from_rgb(43, 46, 51);
+const LINE: Color32 = Color32::from_rgb(58, 62, 68);
+const TEXT: Color32 = Color32::from_rgb(235, 238, 242);
+const MUTED: Color32 = Color32::from_rgb(170, 177, 187);
+const ACCENT: Color32 = Color32::from_rgb(164, 198, 253);
+const BLUE: Color32 = Color32::from_rgb(53, 91, 149);
+const AMBER: Color32 = Color32::from_rgb(248, 201, 132);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum SettingsPage {
+    #[default]
+    Devices,
+    Bindings,
+    General,
+}
 
 pub fn install_style(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
     #[cfg(windows)]
-    {
-        use std::path::PathBuf;
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            let directory = PathBuf::from(root).join("Fonts");
-            for (file, name, family) in [
-                ("segoeui.ttf", "Segoe UI", FontFamily::Proportional),
-                (
-                    "SegUIVar.ttf",
-                    "Segoe UI Variable",
-                    FontFamily::Proportional,
-                ),
-                (
-                    "seguisb.ttf",
-                    "Segoe UI Semibold",
-                    FontFamily::Name("semibold".into()),
-                ),
-                (
-                    "SegoeIcons.ttf",
-                    "Segoe Fluent Icons",
-                    FontFamily::Name("icons".into()),
-                ),
-            ] {
-                if let Ok(bytes) = std::fs::read(directory.join(file)) {
-                    fonts
-                        .font_data
-                        .insert(name.into(), egui::FontData::from_owned(bytes).into());
-                    fonts
-                        .families
-                        .entry(family)
-                        .or_default()
-                        .insert(0, name.into());
-                }
-            }
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        if let Ok(font) = std::fs::read(
+            std::path::PathBuf::from(root)
+                .join("Fonts")
+                .join("SegUIVar.ttf"),
+        ) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("Segoe UI".into(), egui::FontData::from_owned(font).into());
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "Segoe UI".into());
+            ctx.set_fonts(fonts);
         }
     }
-    for name in ["semibold", "icons"] {
-        let fallback = fonts.families[&FontFamily::Proportional].clone();
-        fonts
-            .families
-            .entry(FontFamily::Name(name.into()))
-            .or_default()
-            .extend(fallback);
-    }
-    ctx.set_fonts(fonts);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BACKGROUND;
-    visuals.window_fill = SURFACE;
-    visuals.popup_shadow = egui::epaint::Shadow::NONE;
+    visuals.window_fill = PANEL;
+    visuals.extreme_bg_color = CONTROL;
     visuals.override_text_color = Some(TEXT);
-    visuals.extreme_bg_color = Color32::from_rgb(45, 49, 60);
-    visuals.selection.bg_fill = Color32::from_rgb(47, 95, 196);
-    for widget in [
-        &mut visuals.widgets.inactive,
-        &mut visuals.widgets.hovered,
-        &mut visuals.widgets.active,
+    visuals.selection.bg_fill = BLUE;
+    for (widget, fill, line) in [
+        (&mut visuals.widgets.inactive, CONTROL, LINE),
+        (
+            &mut visuals.widgets.hovered,
+            Color32::from_rgb(52, 56, 62),
+            MUTED,
+        ),
+        (&mut visuals.widgets.active, BLUE, ACCENT),
     ] {
-        widget.bg_fill = Color32::from_rgb(45, 49, 60);
-        widget.weak_bg_fill = widget.bg_fill;
-        widget.bg_stroke = Stroke::new(1.0_f32, BORDER);
-        widget.corner_radius = 8.into();
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.bg_stroke = Stroke::new(1.0_f32, line);
+        widget.corner_radius = 5.into();
     }
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
-        style.spacing.item_spacing = vec2(10.0, 8.0);
-        style.spacing.button_padding = vec2(12.0, 6.0);
+        style.spacing.item_spacing = vec2(10.0, 10.0);
+        style.spacing.button_padding = vec2(11.0, 7.0);
+        style.spacing.interact_size.y = 29.0;
         style
             .text_styles
-            .insert(egui::TextStyle::Body, FontId::proportional(13.0));
+            .insert(egui::TextStyle::Body, FontId::proportional(14.0));
         style
             .text_styles
-            .insert(egui::TextStyle::Button, FontId::proportional(13.0));
-        style.interaction.tooltip_delay = 0.12;
+            .insert(egui::TextStyle::Button, FontId::proportional(14.0));
     });
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
+    egui::TopBottomPanel::top("navigation")
+        .frame(
+            egui::Frame::new()
+                .fill(PANEL)
+                .inner_margin(egui::Margin::symmetric(22, 11)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("MSPlus").size(17.0).strong());
+                ui.add_space(12.0);
+                for (page, label) in [
+                    (Page::Desk, "Desk"),
+                    (Page::Arrangement, "Arrangement"),
+                    (Page::Settings, "Settings"),
+                ] {
+                    if ui.selectable_label(app.page == page, label).clicked() {
+                        app.open_page(page);
+                    }
+                }
+                if app.dry_run {
+                    ui.label(RichText::new("Dry run").color(AMBER));
+                }
+            });
+        });
+    egui::TopBottomPanel::bottom("status")
+        .frame(
+            egui::Frame::new()
+                .fill(PANEL)
+                .inner_margin(egui::Margin::symmetric(22, 8)),
+        )
+        .show(ctx, |ui| {
+            if let Some(warning) = app.warning.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(warning).color(AMBER));
+                    if ui.small_button("Dismiss").clicked() {
+                        app.warning = None;
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                if app.foreground_work {
+                    ui.spinner();
+                }
+                ui.add(egui::Label::new(RichText::new(&app.status).color(MUTED)).truncate())
+                    .on_hover_text(&app.status);
+            });
+        });
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(BACKGROUND)
-                .inner_margin(egui::Margin {
-                    left: 20,
-                    right: 20,
-                    top: 12,
-                    bottom: 20,
-                }),
+                .inner_margin(egui::Margin::same(22)),
         )
-        .show(ctx, |ui| {
-            let activity = app.screens.iter().fold([0, 0], |mut result, screen| {
-                if let Some(side) = app
-                    .settings
-                    .monitors
-                    .get(&screen.monitor.id)
-                    .and_then(|settings| {
-                        screen
-                            .monitor
-                            .current
-                            .as_ref()
-                            .ok()
-                            .and_then(|&input| settings.active(input))
-                    })
-                    .filter(|_| screen.reachable)
-                {
-                    result[usize::from(side == Computer::Pc)] += 1;
-                }
-                result
-            });
-            let canvas = ui.max_rect().expand2(vec2(20.0, 0.0));
-            let canvas =
-                Rect::from_min_max(canvas.min - vec2(0.0, 12.0), canvas.max + vec2(0.0, 20.0));
-            let count = app.screens.len().max(1) as f32;
-            for (index, fraction, color) in
-                [(0, 0.2, rgb(43, 140, 255)), (1, 0.8, rgb(154, 91, 255))]
-            {
-                if activity[index] != 0 {
-                    glow(
-                        ui.painter(),
-                        pos2(
-                            canvas.left() + canvas.width() * fraction,
-                            canvas.top() + 0.95 * canvas.height(),
-                        ),
-                        canvas.size() * vec2(0.75, 0.8),
-                        color,
-                        (26.0 * activity[index] as f32 / count) as u8,
-                    );
-                }
-            }
-            let spacing = ui.spacing().item_spacing.y;
-            ui.spacing_mut().item_spacing.y = 0.0;
-            header(app, ui);
-            ui.add_space(8.0);
-            ui.spacing_mut().item_spacing.y = spacing;
-            if app.editing {
-                settings(app, ui);
-            } else {
-                desk(app, ui, activity);
-            }
+        .show(ctx, |ui| match app.page {
+            Page::Desk => desk(app, ui),
+            Page::Arrangement => arrangement(app, ui),
+            Page::Settings => settings(app, ui),
         });
     confirm_test(app, ctx);
+    confirm_arrangement(app, ctx);
 }
 
-fn header(app: &mut App, ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-    let settings_pos = pos2(rect.right() - 19.0, rect.center().y);
-    let refresh_pos = settings_pos - vec2(46.0, 0.0);
-    let dot = if app.busy {
-        BLUE
-    } else if app.status.starts_with("Could not") || app.status.contains("do not answer") {
-        RED
-    } else {
-        GREEN
-    };
-    ui.painter()
-        .circle_filled(rect.left_center() + vec2(6.5, 0.0), 4.5, dot);
-    let status = if app.dry_run {
-        format!("{} · Dry run", app.status)
-    } else {
-        app.status.clone()
-    };
-    let text_rect = Rect::from_min_max(
-        rect.min + vec2(22.0, 0.0),
-        pos2(refresh_pos.x - 50.0, rect.bottom()),
-    );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(text_rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        |ui| {
-            ui.add(egui::Label::new(RichText::new(status).size(14.0).color(MUTED)).truncate());
-        },
-    );
-    let (label, glyph, fallback) = if app.editing {
-        ("Back", '\u{e72b}', "‹")
-    } else {
-        ("Settings", '\u{e713}', "⚙")
-    };
-    if icon_button(ui, settings_pos, label, glyph, fallback, !app.busy) {
-        if app.editing {
-            app.editing = false;
-        } else {
-            app.begin_settings();
+fn heading(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).size(26.0).strong());
+}
+
+fn surface() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::same(14))
+}
+
+fn primary(text: &str) -> egui::Button<'_> {
+    egui::Button::new(text)
+        .fill(BLUE)
+        .stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.6)))
+}
+
+fn desk(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        heading(ui, "Displays");
+        ui.add_space(8.0);
+        if ui
+            .add_enabled(!app.busy, egui::Button::new("Refresh"))
+            .clicked()
+        {
+            app.scan(true, false);
         }
+        if ui
+            .add_enabled(!app.busy, primary("Auto-configure"))
+            .on_hover_text("Read the current inputs from the displays active on this computer.")
+            .clicked()
+        {
+            app.auto_configure();
+        }
+    });
+    if app.screens.is_empty() {
+        let message = if app.busy {
+            "Looking for external displays…"
+        } else {
+            platform::desktop_note().unwrap_or("Connect an external display, then choose Refresh.")
+        };
+        ui.label(RichText::new(message).color(MUTED));
+        return;
     }
-    if icon_button(
-        ui,
-        refresh_pos,
-        "Look for the monitors again",
-        '\u{e72c}',
-        "↻",
-        !app.busy,
-    ) {
-        app.scan(true, false);
+    let mut switch = None;
+    surface().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Switch all bound displays").strong());
+            for source in &app.settings.devices {
+                let bound = app.screens.iter().any(|screen| {
+                    screen.reachable
+                        && app
+                            .settings
+                            .monitors
+                            .get(&screen.monitor.id)
+                            .and_then(|m| m.input(source.id))
+                            .is_some()
+                });
+                if ui
+                    .add_enabled(bound, egui::Button::new(&source.name))
+                    .clicked()
+                {
+                    switch = Some((source.id, None));
+                }
+            }
+        });
+    });
+    let columns = ((ui.available_width() + 10.0) / 238.0).floor().max(1.0) as usize;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for row in app.screens.chunks(columns) {
+                ui.columns(columns, |cells| {
+                    for (cell, screen) in cells.iter_mut().zip(row) {
+                        if let Some(target) = monitor_card(cell, app, screen) {
+                            switch = Some((target, Some(screen.monitor.id.clone())));
+                        }
+                    }
+                });
+                ui.add_space(3.0);
+            }
+        });
+    if let Some((device, screen)) = switch {
+        app.switch(device, screen.as_deref(), false);
     }
-    if let Some(warning) = &app.warning {
-        info(ui, refresh_pos - vec2(38.0, 0.0), warning.clone(), AMBER);
-    }
-    ui.add_space(6.0);
-    let (progress, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
-    if app.usb_learning || (app.busy && app.status != "Ready") {
-        let x = (ui.input(|input| input.time) * 0.85).fract() as f32;
-        let start = progress.left() + x * progress.width() * 0.75;
-        ui.painter().rect_filled(
-            Rect::from_min_size(
-                pos2(start, progress.top()),
-                vec2(progress.width() * 0.25, 2.0),
-            ),
-            1,
-            BLUE,
+}
+
+fn monitor_card(ui: &mut egui::Ui, app: &App, screen: &Screen) -> Option<DeviceId> {
+    let id = &screen.monitor.id;
+    let saved = app.settings.monitors.get(id);
+    let current = app.active_source(screen);
+    let mut requested = None;
+    surface().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let width = ui.available_width();
+        photo(ui, app, &screen.monitor.model, vec2(width, 153.0));
+        ui.add(
+            egui::Label::new(
+                RichText::new(saved.map_or(&screen.monitor.name, |saved| &saved.name))
+                    .size(16.0)
+                    .strong(),
+            )
+            .truncate(),
+        );
+        if !screen.reachable {
+            let status = if app.desktop_has(&screen.monitor) {
+                "Desktop active here · DDC/CI unavailable"
+            } else {
+                "Unavailable from this computer"
+            };
+            ui.label(RichText::new(status).color(MUTED));
+        } else {
+            let activity = if app.desktop_has(&screen.monitor) {
+                "Desktop active here"
+            } else {
+                "DDC/CI connected"
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(activity).size(12.0).color(MUTED));
+                if let Ok(input) = screen.monitor.current {
+                    ui.label(RichText::new(input_name(input)).size(12.0).color(MUTED));
+                } else {
+                    ui.label(RichText::new("Input unreadable").size(12.0).color(AMBER));
+                }
+            });
+        }
+        let selected = current
+            .map(|source| app.settings.label(source))
+            .unwrap_or("Unknown input");
+        let enabled =
+            screen.reachable && !app.busy && saved.is_some_and(|saved| !saved.bindings.is_empty());
+        ui.add_enabled_ui(enabled, |ui| {
+            egui::ComboBox::from_id_salt((id, "switch"))
+                .selected_text(selected)
+                .width(width - 8.0)
+                .show_ui(ui, |ui| {
+                    for source in &app.settings.devices {
+                        if let Some(input) = saved.and_then(|saved| saved.input(source.id)) {
+                            if ui
+                                .selectable_label(
+                                    current == Some(source.id),
+                                    format!("{} · {}", source.name, input_name(input)),
+                                )
+                                .clicked()
+                            {
+                                requested = Some(source.id);
+                            }
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Switch this display");
+        });
+    });
+    requested
+}
+
+fn photo(ui: &mut egui::Ui, app: &App, model: &str, size: Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 5, Color32::from_rgb(25, 27, 31));
+    if let Some(image) = app.textures.get(model) {
+        let frame = rect.shrink(12.0);
+        let dims = image.size_vec2();
+        let size = dims * (frame.width() / dims.x).min(frame.height() / dims.y);
+        ui.painter().image(
+            image.id(),
+            Rect::from_center_size(frame.center(), size),
+            Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        let width = (size.x * 0.52).min(size.y * 1.33);
+        let height = width * 9.0 / 16.0;
+        let panel = Rect::from_center_size(rect.center() - vec2(0.0, 5.0), vec2(width, height));
+        ui.painter().rect(
+            panel,
+            3,
+            BACKGROUND,
+            Stroke::new(1.5_f32, MUTED),
+            StrokeKind::Inside,
+        );
+        let end = panel.center_bottom() + vec2(0.0, 9.0);
+        ui.painter()
+            .line_segment([panel.center_bottom(), end], Stroke::new(1.5_f32, MUTED));
+        ui.painter().line_segment(
+            [end - vec2(width * 0.18, 0.0), end + vec2(width * 0.18, 0.0)],
+            Stroke::new(1.5_f32, MUTED),
         );
     }
 }
 
-fn icon_button(
-    ui: &mut egui::Ui,
-    center: Pos2,
-    label: &str,
-    glyph: char,
-    fallback: &str,
-    enabled: bool,
-) -> bool {
-    let rect = Rect::from_center_size(center, Vec2::splat(38.0));
-    let response = ui.interact(
-        rect,
-        ui.id().with(label),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    ui.painter().circle_filled(
-        center,
-        19.0,
-        if response.hovered() && enabled {
-            rgb(47, 49, 56)
-        } else {
-            rgb(27, 29, 36)
-        },
-    );
-    icon(
-        ui.painter(),
-        center,
-        glyph,
-        fallback,
-        16.0,
-        if enabled { rgb(198, 203, 216) } else { MUTED },
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response
-        .on_hover_text(label)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-}
-
-fn icon(
-    painter: &egui::Painter,
-    center: Pos2,
-    glyph: char,
-    fallback: &str,
-    size: f32,
-    color: Color32,
-) {
-    let family = FontFamily::Name("icons".into());
-    let font = FontId::new(size, family);
-    let available = painter.ctx().fonts(|fonts| fonts.has_glyph(&font, glyph));
-    let (text, font) = if available {
-        (glyph.to_string(), font)
-    } else {
-        (fallback.to_owned(), FontId::proportional(size))
-    };
-    painter.text(center, Align2::CENTER_CENTER, text, font, color);
-}
-
-fn info(ui: &mut egui::Ui, at: Pos2, text: String, color: Color32) {
-    let rect = Rect::from_center_size(at, Vec2::splat(18.0));
-    let response = ui.interact(
-        rect,
-        ui.id().with(("info", at.x as i32, at.y as i32)),
-        Sense::hover(),
-    );
-    if response.hovered() {
-        ui.painter().circle_filled(at, 8.0, BLUE);
-    }
-    ui.painter()
-        .circle_stroke(at, 8.0, Stroke::new(1.3_f32, color));
-    ui.painter().text(
-        at,
-        Align2::CENTER_CENTER,
-        "i",
-        semibold(11.0),
-        if response.hovered() { TEXT } else { color },
-    );
-    response
-        .on_hover_text(text)
-        .on_hover_cursor(egui::CursorIcon::Help);
-}
-
-fn desk(app: &mut App, ui: &mut egui::Ui, activity: [usize; 2]) {
-    if let Some(note) = platform::desktop_note() {
-        ui.label(RichText::new(note).color(MUTED));
-    }
-    let mut action = None;
-    let width = ui.available_width();
-    egui::ScrollArea::both().show(ui, |ui| {
-        let count = app.screens.len().max(1);
-        let width = width.max(136.0 * count as f32);
-        let (desk, _) = ui.allocate_exact_size(vec2(width, 429.0), Sense::hover());
-        let painter = ui.painter().clone();
-        let buttons = [Computer::Laptop, Computer::Pc].map(|side| {
-            let left = desk.left()
-                + if side == Computer::Pc {
-                    (width + 16.0) / 2.0
-                } else {
-                    0.0
-                };
-            Rect::from_min_size(
-                pos2(left, desk.top() + 333.0),
-                vec2((width - 16.0) / 2.0, 96.0),
-            )
-        });
-        let slot = width / count as f32;
-        let mut cables = Vec::with_capacity(count * 2);
-        let time = ui.input(|input| input.time);
-        let moving = ui.input(|input| {
-            input.viewport().focused.unwrap_or(false)
-                && input
-                    .pointer
-                    .hover_pos()
-                    .is_some_and(|point| desk.contains(point))
-                && input.pointer.delta() != Vec2::ZERO
-        });
-        let activity_id = ui.id().with("desk-activity");
-        let last_motion = ui.data_mut(|data| {
-            if moving {
-                data.insert_temp(activity_id, time);
-            }
-            data.get_temp::<f64>(activity_id)
-        });
-        let animate = ui.input(|input| input.viewport().focused.unwrap_or(false))
-            && last_motion.is_some_and(|last| time - last < 1.5);
-        for (index, screen) in app.screens.iter().enumerate() {
-            let monitor = &screen.monitor;
-            let Some(settings) = app.settings.monitors.get(&monitor.id) else {
-                continue;
-            };
-            let x = desk.left() + slot * (index as f32 + 0.5);
-            let tile = Rect::from_center_size(pos2(x, desk.top() + 95.0), vec2(slot - 16.0, 190.0));
-            let active = monitor
-                .current
-                .as_ref()
-                .ok()
-                .and_then(|&input| settings.active(input))
-                .filter(|_| screen.reachable);
-            let color = active
-                .map(side_color)
-                .unwrap_or(Color32::from_rgb(90, 98, 120));
-            let target = active.unwrap_or(app.this_computer()).other();
-            let label = format!("Switch to {}", app.settings.label(target));
-            let response = ui.interact(
-                tile,
-                ui.id().with(&monitor.id),
-                if screen.reachable && !app.busy {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
-            );
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::WidgetType::Button,
-                    screen.reachable && !app.busy,
-                    &label,
-                )
-            });
-            glow(&painter, tile.center(), tile.size() * 0.54, color, 25);
-            let picture = tile.shrink(10.0);
-            let scale = if response.hovered() && screen.reachable {
-                1.04
-            } else {
-                1.0
-            };
-            if let Some(texture) = app.textures.get(&monitor.model) {
-                let dim = texture.size_vec2();
-                let size = dim * (picture.width() / dim.x).min(picture.height() / dim.y) * scale;
-                painter.image(
-                    texture.id(),
-                    Rect::from_center_size(picture.center(), size),
-                    Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                    Color32::from_white_alpha(if screen.reachable { 255 } else { 102 }),
-                );
-            } else {
-                let size =
-                    vec2(240.0, 180.0) * ((tile.width() - 40.0) / 240.0).min(158.0 / 180.0) * scale;
-                draw_monitor(&painter, Rect::from_center_size(picture.center(), size));
-            }
-            if response.hovered() || response.has_focus() {
-                let hint = if screen.reachable {
-                    label.as_str()
-                } else {
-                    "Not reachable from here"
-                };
-                let galley = painter.layout(
-                    hint.into(),
-                    semibold(13.0),
-                    TEXT,
-                    (tile.width() - 30.0).max(58.0),
-                );
-                let bounds =
-                    Rect::from_center_size(tile.center(), galley.size() + vec2(28.0, 12.0));
-                painter.rect(
-                    bounds,
-                    15,
-                    Color32::from_rgba_unmultiplied(20, 24, 36, 230),
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(89)),
-                    StrokeKind::Inside,
-                );
-                painter.galley(bounds.center() - galley.size() / 2.0, galley, TEXT);
-            }
-            if response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                action = Some((target, Some(monitor.id.clone())));
-            }
-            let name = painter.layout(
-                settings.name.clone(),
-                semibold(15.0),
-                TEXT,
-                (slot - 60.0).max(65.0),
-            );
-            let left = x - (name.size().x + 40.0) / 2.0;
-            let title_y = desk.top() + 205.0;
-            painter.circle_filled(
-                pos2(left + 4.0, title_y),
-                4.0,
-                if !screen.reachable {
-                    MUTED
-                } else if monitor.current.is_err() {
-                    RED
-                } else {
-                    GREEN
-                },
-            );
-            let name_width = name.size().x;
-            painter.galley(pos2(left + 16.0, title_y - name.size().y / 2.0), name, TEXT);
-            let summary = monitor_details(app, screen, settings, active);
-            info(
-                ui,
-                pos2(left + 32.0 + name_width, title_y),
-                summary.clone(),
-                MUTED,
-            );
-            let port = if !screen.reachable {
-                "Not reachable".to_owned()
-            } else {
-                monitor
-                    .current
-                    .as_ref()
-                    .map(|input| port_name(*input))
-                    .unwrap_or_else(|_| "No answer".into())
-            };
-            let text = painter.layout_no_wrap(port, semibold(13.0), TEXT);
-            let chip = Rect::from_center_size(
-                pos2(x, desk.top() + 236.0),
-                vec2(text.size().x + 24.0, 25.0),
-            );
-            painter.rect(
-                chip,
-                11,
-                SURFACE,
-                Stroke::new(1.5_f32, color),
-                StrokeKind::Inside,
-            );
-            painter.galley(chip.center() - text.size() / 2.0, text, TEXT);
-            ui.interact(chip, ui.id().with((&monitor.id, "port")), Sense::hover())
-                .on_hover_text(summary);
-            for side in [Computer::Laptop, Computer::Pc] {
-                let button = buttons[usize::from(side == Computer::Pc)];
-                let start = button.center_top()
-                    + vec2((index as f32 - (count - 1) as f32 / 2.0) * 26.0, 0.0);
-                let end = chip.center_bottom();
-                let mid = (start.y + end.y) / 2.0;
-                cables.push((
-                    [start, pos2(start.x, mid), pos2(end.x, mid), end],
-                    side,
-                    active == Some(side),
-                ));
-            }
-        }
-        for lit in [false, true] {
-            for &(points, side, active) in &cables {
-                if active == lit {
-                    draw_cable(
-                        &painter,
-                        points,
-                        side_color(side),
-                        active,
-                        if animate { time } else { 0.0 },
-                    );
-                }
-            }
-        }
-        if animate && cables.iter().any(|(_, _, active)| *active) {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
-        }
-        for (index, side) in [Computer::Laptop, Computer::Pc].into_iter().enumerate() {
-            let label = app.settings.label(side);
-            let rect = buttons[index];
-            let response = ui.interact(
-                rect,
-                ui.id().with(side == Computer::Pc),
-                if app.screens.iter().any(|screen| screen.reachable) && !app.busy {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
-            );
-            let on = !app.screens.is_empty() && activity[index] == app.screens.len();
-            let fill = if side == Computer::Laptop {
-                [rgb(43, 140, 255), rgb(59, 91, 219)]
-            } else {
-                [rgb(154, 91, 255), rgb(192, 64, 143)]
-            };
-            painter.rect(
-                rect,
-                14,
-                SURFACE,
-                Stroke::new(1.0_f32, BORDER),
-                StrokeKind::Inside,
-            );
-            if on {
-                rounded_gradient(&painter, rect, fill);
-            }
-            if response.hovered() || response.has_focus() {
-                painter.rect_filled(rect, 14, Color32::from_white_alpha(23));
-            }
-            let modifier = if cfg!(target_os = "macos") {
-                "Control+Option"
-            } else {
-                "Ctrl+Alt"
-            };
-            let note = format!(
-                "{modifier}+{}{}",
-                index + 1,
-                if side == app.this_computer() {
-                    ", this computer"
-                } else {
-                    ""
-                }
-            );
-            let label_text =
-                painter.layout(label.into(), semibold(16.0), TEXT, rect.width() - 70.0);
-            let note_text = painter.layout(
-                note,
-                FontId::proportional(13.0),
-                TEXT.gamma_multiply(0.8),
-                rect.width() - 70.0,
-            );
-            let block = 52.0 + label_text.size().x.max(note_text.size().x);
-            let left = rect.center().x - block / 2.0;
-            icon(
-                &painter,
-                pos2(left + 18.0, rect.center().y),
-                if index == 0 { '\u{e7f8}' } else { '\u{e977}' },
-                if index == 0 { "▱" } else { "▣" },
-                36.0,
-                TEXT,
-            );
-            let text_height = label_text.size().y + note_text.size().y + 3.0;
-            let y = rect.center().y - text_height / 2.0;
-            let title_height = label_text.size().y;
-            painter.galley(pos2(left + 52.0, y), label_text, TEXT);
-            painter.galley(pos2(left + 52.0, y + title_height + 3.0), note_text, TEXT);
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, !app.busy, label)
-            });
-            if response
-                .on_hover_text(format!("Switch every monitor to {label}"))
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                action = Some((side, None));
-            }
-        }
-    });
-    if let Some((side, screen)) = action {
-        app.switch(side, screen.as_deref(), false);
-    }
-}
-
-fn monitor_details(
-    app: &App,
-    screen: &crate::app::Screen,
-    settings: &crate::model::MonitorSettings,
-    active: Option<Computer>,
-) -> String {
-    let inputs = settings
-        .inputs
-        .iter()
-        .map(|&input| port_name(input))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let showing = active
-        .map(|side| app.settings.label(side))
-        .unwrap_or("Unknown");
-    let ret = match settings.can_return {
-        Some(true) => "This computer can bring it back",
-        Some(false) => "Use the monitor’s own button to return",
-        None => "Not tested yet",
-    };
-    let mut details =
-        format!("Showing     {showing}\nInputs         {inputs}\nReturn        {ret}");
-    if !screen.reachable {
-        details.push_str("\n\nUse the monitor’s own Input Source menu.");
-    } else if screen.monitor.current.is_err() {
-        details.push_str("\n\nTurn on DDC/CI in the monitor’s own menu.");
-    }
-    details
-}
-
-fn draw_monitor(painter: &egui::Painter, rect: Rect) {
-    let unit = rect.width() / 240.0;
-    let display = Rect::from_min_size(rect.min, vec2(240.0, 140.0) * unit);
-    painter.rect(
-        display,
-        5,
-        rgb(10, 12, 18),
-        Stroke::new(1.5_f32, rgb(74, 82, 104)),
-        StrokeKind::Inside,
-    );
-    let inner = display.shrink(5.0 * unit);
-    rounded_gradient(painter, inner, [rgb(42, 51, 82), rgb(22, 26, 40)]);
-    painter.rect_filled(
-        Rect::from_center_size(
-            rect.center_bottom() - vec2(0.0, 24.0 * unit),
-            vec2(26.0, 32.0) * unit,
-        ),
-        0,
-        rgb(58, 65, 87),
-    );
-    painter.rect_filled(
-        Rect::from_center_size(
-            rect.center_bottom() - vec2(0.0, 4.0 * unit),
-            vec2(96.0, 8.0) * unit,
-        ),
-        4,
-        rgb(74, 82, 104),
-    );
-}
-
-fn draw_cable(painter: &egui::Painter, points: [Pos2; 4], color: Color32, active: bool, time: f64) {
-    let stroke = |width, color| {
-        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
-            points,
-            false,
-            Color32::TRANSPARENT,
-            Stroke::new(width, color),
-        ));
-    };
-    if !active {
-        stroke(1.5_f32, rgb(53, 60, 78));
-        return;
-    }
-    stroke(10.0_f32, alpha(color, 14));
-    stroke(3.0_f32, color);
-    let curve = egui::epaint::CubicBezierShape::from_points_stroke(
-        points,
-        false,
-        Color32::TRANSPARENT,
-        Stroke::NONE,
-    );
-    let path = curve.flatten(Some(0.35));
-    let mut distance = (16.0 - (time * 19.0) as f32 % 16.0) % 16.0;
-    for edge in path.windows(2) {
-        let length = edge[0].distance(edge[1]);
-        if length <= 0.001 {
-            continue;
-        }
-        while distance <= length {
-            painter.circle_filled(
-                edge[0].lerp(edge[1], distance / length),
-                1.5,
-                Color32::WHITE,
-            );
-            distance += 16.0;
-        }
-        distance -= length;
-    }
-}
-
-fn glow(painter: &egui::Painter, origin: Pos2, radius: Vec2, color: Color32, opacity: u8) {
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(origin, alpha(color, opacity));
-    for step in 0..=32 {
-        let angle = step as f32 * std::f32::consts::TAU / 32.0;
-        mesh.colored_vertex(origin + Vec2::angled(angle) * radius, alpha(color, 0));
-        if step != 0 {
-            mesh.add_triangle(0, step, step + 1);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
-}
-
-fn rounded_gradient(painter: &egui::Painter, rect: Rect, colors: [Color32; 2]) {
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.center(), colors[0].lerp_to_gamma(colors[1], 0.5));
-    let radius = 13.0_f32.min(rect.height() / 4.0);
-    for (corner, center) in [
-        rect.right_top() + vec2(-radius, radius),
-        rect.right_bottom() - Vec2::splat(radius),
-        rect.left_bottom() + vec2(radius, -radius),
-        rect.left_top() + Vec2::splat(radius),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for step in 0..=8 {
-            let angle = (corner as f32 - 1.0 + step as f32 / 8.0) * std::f32::consts::FRAC_PI_2;
-            let point = center + Vec2::angled(angle) * radius;
-            let offset = ((point.x - rect.left()) / rect.width()
-                + (point.y - rect.top()) / rect.height())
-                / 2.0;
-            mesh.colored_vertex(point, colors[0].lerp_to_gamma(colors[1], offset));
-            let index = mesh.vertices.len() as u32 - 1;
-            if index > 1 {
-                mesh.add_triangle(0, index - 1, index);
-            }
-        }
-    }
-    mesh.add_triangle(0, mesh.vertices.len() as u32 - 1, 1);
-    painter.add(egui::Shape::mesh(mesh));
-}
-
-fn side_color(side: Computer) -> Color32 {
-    if side == Computer::Laptop {
-        BLUE
-    } else {
-        PURPLE
-    }
-}
-fn semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("semibold".into()))
-}
-fn rgb(r: u8, g: u8, b: u8) -> Color32 {
-    Color32::from_rgb(r, g, b)
-}
-fn alpha(color: Color32, a: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
-}
-
-fn port_name(input: u8) -> String {
-    match input {
-        1 => "VGA1",
-        2 => "VGA2",
-        3 => "DVI1",
-        4 => "DVI2",
-        15 => "DP1",
-        16 => "DP2",
-        17 => "HDMI1",
-        18 => "HDMI2",
-        27 => "USB-C",
-        _ => return format!("Input {input}"),
-    }
-    .into()
-}
-
 fn settings(app: &mut App, ui: &mut egui::Ui) {
-    let mut requested_test = None;
-    let mut requested_photo = None;
-    let mut learn = false;
-    let mut redetect = false;
-    let mut save = false;
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.label(RichText::new("Computers").color(MUTED));
-        ui.columns(2, |columns| {
-            columns[0].add_sized([columns[0].available_width(), 30.0], egui::TextEdit::singleline(&mut app.draft.laptop_name))
-                .on_hover_text("Name of the left computer");
-            columns[1].add_sized([columns[1].available_width(), 30.0], egui::TextEdit::singleline(&mut app.draft.pc_name))
-                .on_hover_text("Name of the right computer");
-        });
-        ui.add_space(10.0);
-        ui.label(RichText::new("Monitors and their input for each computer").color(MUTED))
-            .on_hover_text("Click a picture to try another photo. Test checks if this computer can bring back the monitor.");
-        for screen in &app.screens {
-            let id = &screen.monitor.id;
-            let Some(monitor) = app.draft.monitors.get_mut(id) else { continue };
-            ui.allocate_ui_with_layout(vec2(ui.available_width(), 52.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let input_width = ((ui.available_width() - 294.0) / 2.0).clamp(94.0, 130.0);
-                let name_width = (ui.available_width() - 194.0 - 2.0 * input_width).max(94.0);
-                let response = if let Some(texture) = app.textures.get(&screen.monitor.model) {
-                    let size = texture.size_vec2();
-                    let size = size * (70.0 / size.x).min(44.0 / size.y);
-                    ui.add_sized([84.0, 52.0], egui::Button::image(egui::Image::new((texture.id(), size))))
-                } else {
-                    ui.add_sized([84.0, 52.0], egui::Button::new("▣"))
-                };
-                if response.on_hover_text("Try another photo").clicked() && !app.dry_run {
-                    requested_photo = Some(screen.monitor.model.clone());
-                }
-                ui.add_sized([name_width, 30.0], egui::TextEdit::singleline(&mut monitor.name))
-                    .on_hover_text("Name shown for this monitor");
-                input_control(ui, (id, "laptop"), &mut monitor.laptop, &monitor.inputs, &app.draft.laptop_name, input_width);
-                input_control(ui, (id, "pc"), &mut monitor.pc, &monitor.inputs, &app.draft.pc_name, input_width);
-                if ui.add_enabled(!app.busy && screen.reachable,
-                    egui::Button::new("Test").min_size(vec2(62.0, 31.0)))
-                    .on_hover_text("Switches this monitor away and checks if this computer can bring it back.").clicked() {
-                    requested_test = Some(id.clone());
-                }
-            });
-        }
-        ui.add_space(8.0);
+    heading(ui, "Settings");
+    let tab_id = ui.id().with("settings-tab");
+    let mut tab = ui
+        .data_mut(|data| data.get_temp::<SettingsPage>(tab_id))
+        .unwrap_or_default();
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(&mut tab, SettingsPage::Devices, "Devices");
+        ui.selectable_value(&mut tab, SettingsPage::Bindings, "Display bindings");
+        ui.selectable_value(&mut tab, SettingsPage::General, "General");
+    });
+    ui.data_mut(|data| data.insert_temp(tab_id, tab));
+    egui::TopBottomPanel::bottom("settings-actions").show_inside(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label("This computer is").on_hover_text("Used by the USB switch and hands-off detection.");
-            let automatic = format!("Automatic ({})", app.settings.label(app.this_computer()));
-            let selected = app.draft.this_computer.map(|side| app.draft.label(side)).unwrap_or(&automatic).to_owned();
-            let width = ui.available_width();
-            egui::ComboBox::from_id_salt("this-computer").selected_text(selected).width(width).show_ui(ui, |ui| {
-                ui.selectable_value(&mut app.draft.this_computer, None, automatic);
-                ui.selectable_value(&mut app.draft.this_computer, Some(Computer::Laptop), &app.draft.laptop_name);
-                ui.selectable_value(&mut app.draft.this_computer, Some(Computer::Pc), &app.draft.pc_name);
-            });
-        });
-        ui.add_space(8.0);
-        ui.columns(2, |columns| {
-            columns[0].horizontal(|ui| {
-                toggle(ui, &mut app.draft.follow_usb, "Follow a USB switch", true)
-                    .on_hover_text("Switches the monitors when the learned USB devices move between computers.");
-                if !app.draft.usb_ids.is_empty() && !app.usb_learning {
-                    learn = ui.small_button("↻").on_hover_text("Learn the USB switch again").clicked();
-                }
-            });
-            toggle(&mut columns[1], &mut app.startup_draft,
-                if cfg!(windows) { "Start with Windows" } else { "Start at login" },
-                !app.dry_run && platform::desktop_note().is_none())
-                .on_hover_text("Starts in the tray.");
-        });
-        toggle(ui, &mut app.draft.web_photos, "Monitor photos from the web", true)
-            .on_hover_text("Searches Bing with the monitor model name and stores the image locally.");
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            save = ui.add_sized([110.0, 34.0], egui::Button::new("Save").fill(rgb(49, 109, 235)).corner_radius(14)).clicked();
-            redetect = ui.add_enabled(!app.busy, egui::Button::new("Re-detect").min_size(vec2(88.0, 34.0)).corner_radius(14))
-                .on_hover_text("Forgets the monitors shown here and sets them up again.").clicked();
+            if ui
+                .add_enabled(!app.busy, primary("Save settings"))
+                .clicked()
+            {
+                app.save_settings(app.startup_draft);
+            }
+            if ui.button("Discard changes").clicked() {
+                app.draft = app.settings.clone();
+                app.startup_draft = app.startup;
+                app.warning = None;
+            }
         });
     });
-    if save {
-        app.save_settings(app.startup_draft);
+    egui::ScrollArea::vertical()
+        .id_salt(tab as u8)
+        .auto_shrink([false, false])
+        .show(ui, |ui| match tab {
+            SettingsPage::Devices => device_settings(app, ui),
+            SettingsPage::Bindings => binding_settings(app, ui),
+            SettingsPage::General => general_settings(app, ui),
+        });
+}
+
+fn device_settings(app: &mut App, ui: &mut egui::Ui) {
+    let mut remove = None;
+    surface().show(ui, |ui| {
+        ui.label(RichText::new("Connected sources").strong());
+        ui.label(
+            RichText::new("Add the computers and other devices connected to your displays.")
+                .color(MUTED),
+        );
+        for source in &mut app.draft.devices {
+            ui.push_id(source.id, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut source.name)
+                            .desired_width(240.0)
+                            .hint_text("Device name"),
+                    );
+                    ui.radio_value(&mut app.draft.local, Some(source.id), "This computer");
+                    if ui
+                        .add_enabled(
+                            app.draft.local != Some(source.id),
+                            egui::Button::new("Remove"),
+                        )
+                        .clicked()
+                    {
+                        remove = Some(source.id);
+                    }
+                });
+            });
+        }
+        if ui.button("Add device").clicked() {
+            let count = app.draft.devices.len() + 1;
+            let id = app.draft.add_device(format!("Device {count}"));
+            if let Some(source) = app.draft.devices.iter_mut().find(|source| source.id == id) {
+                source.name = format!("Device {}", id.0);
+            }
+        }
+    });
+    if let Some(id) = remove {
+        app.draft.devices.retain(|source| source.id != id);
+        for monitor in app.draft.monitors.values_mut() {
+            monitor.bindings.remove(&id);
+        }
+        for slot in &mut app.draft.shortcuts {
+            if *slot == Some(id) {
+                *slot = None;
+            }
+        }
+        if app.draft.usb_destination == Some(id) {
+            app.draft.usb_destination = None;
+        }
+        app.draft.layouts.remove(&id);
     }
-    if learn {
-        app.learn_usb();
-    }
-    if let Some(model) = requested_photo {
-        app.next_photo(&model);
-    }
-    if let Some(id) = requested_test {
-        let unchanged = app
-            .settings
-            .monitors
-            .get(&id)
-            .zip(app.draft.monitors.get(&id))
-            .is_some_and(|(saved, draft)| (saved.laptop, saved.pc) == (draft.laptop, draft.pc));
-        if !unchanged || app.settings.this_computer != app.draft.this_computer {
-            app.warning = Some("Save your input choices before testing.".into());
-        } else if app.dry_run {
-            app.start_test(id);
+    surface().show(ui, |ui| {
+        ui.label(RichText::new("Global shortcuts").strong());
+        let modifier = if cfg!(target_os = "macos") {
+            "Control + Option"
         } else {
-            app.confirm_test = Some(id);
+            "Ctrl + Left Alt"
+        };
+        for index in 0..2 {
+            ui.horizontal(|ui| {
+                ui.label(format!("{modifier} + {}", index + 1));
+                source_choice(
+                    ui,
+                    ("shortcut", index),
+                    &app.draft.devices,
+                    &mut app.draft.shortcuts[index],
+                    None,
+                    "Unassigned",
+                );
+            });
+        }
+    });
+}
+
+fn binding_settings(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Choose an input for each device on each display.").color(MUTED));
+        if ui.add_enabled(!app.busy && app.draft.local == app.settings.local, egui::Button::new("Auto-configure current computer"))
+            .on_hover_text("Save the local device first. This reads the visible inputs and does not send switching commands.").clicked() {
+            app.auto_configure();
+        }
+    });
+    let selected_id = ui.id().with("binding-display");
+    let mut selected = ui
+        .data_mut(|data| data.get_temp::<String>(selected_id))
+        .filter(|id| app.draft.monitors.contains_key(id))
+        .or_else(|| app.draft.monitors.keys().next().cloned());
+    let Some(id) = &mut selected else {
+        ui.label("Refresh the desk to detect an external display.");
+        return;
+    };
+    egui::ComboBox::from_id_salt("binding-screen")
+        .selected_text(&app.draft.monitors[id].name)
+        .width(230.0)
+        .show_ui(ui, |ui| {
+            for (key, monitor) in &app.draft.monitors {
+                ui.selectable_value(id, key.clone(), &monitor.name);
+            }
+        });
+    ui.data_mut(|data| data.insert_temp(selected_id, id.clone()));
+    let screen = app.screens.iter().find(|screen| screen.monitor.id == *id);
+    let model = screen.map(|screen| screen.monitor.model.clone());
+    let mut photo_request = false;
+    let mut test = None;
+    let local = app.draft.local;
+    let applied = app
+        .settings
+        .monitors
+        .get(id)
+        .map(|monitor| monitor.bindings.clone());
+    let monitor = app
+        .draft
+        .monitors
+        .get_mut(id)
+        .expect("selected monitor exists");
+    surface().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Display name");
+            ui.text_edit_singleline(&mut monitor.name);
+            if model.is_some()
+                && ui
+                    .add_enabled(
+                        app.settings.web_photos && !app.dry_run,
+                        egui::Button::new("Change photo"),
+                    )
+                    .clicked()
+            {
+                photo_request = true;
+            }
+        });
+        for source in &app.draft.devices {
+            let mut choice = monitor.input(source.id);
+            ui.push_id(source.id, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&source.name).strong());
+                    let available: Vec<_> = monitor
+                        .inputs
+                        .iter()
+                        .copied()
+                        .filter(|input| !claimed(monitor, source.id, *input))
+                        .collect();
+                    egui::ComboBox::from_id_salt("port")
+                        .selected_text(choice.map(input_name).unwrap_or_else(|| "Unbound".into()))
+                        .width(160.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut choice, None, "Unbound");
+                            for input in available {
+                                ui.selectable_value(&mut choice, Some(input), input_name(input));
+                            }
+                            if ui.button("Enter port number").clicked() && choice.is_none() {
+                                choice =
+                                    (1..=255).find(|&input| !claimed(monitor, source.id, input));
+                            }
+                        });
+                    if let Some(input) = &mut choice {
+                        ui.add(egui::DragValue::new(input).range(1..=255))
+                            .on_hover_text("DDC/CI input number");
+                        if Some(source.id) != local
+                            && applied.as_ref() == Some(&monitor.bindings)
+                            && choice == monitor.input(source.id)
+                            && app.settings.local == local
+                            && local.and_then(|id| monitor.input(id)).is_some()
+                            && screen.is_some_and(|screen| screen.reachable)
+                            && ui
+                                .add_enabled(!app.busy, egui::Button::new("Test return"))
+                                .clicked()
+                        {
+                            test = Some(source.id);
+                        }
+                    }
+                });
+            });
+            if let Some(input) = choice {
+                monitor.bindings.insert(source.id, input);
+            } else {
+                monitor.bindings.remove(&source.id);
+            }
+        }
+        if let Some(result) = monitor.can_return {
+            ui.label(if result {
+                "Return test passed."
+            } else {
+                "Could not confirm return to this computer."
+            });
+        }
+    });
+    if let Some(device) = test {
+        if app.dry_run {
+            app.start_test(id.clone(), device);
+        } else {
+            app.confirm_test = Some((id.clone(), device));
         }
     }
-    if redetect {
-        app.scan(true, true);
+    if photo_request {
+        if let Some(model) = model {
+            app.next_photo(&model);
+        }
     }
 }
 
-fn toggle(ui: &mut egui::Ui, enabled: &mut bool, label: &str, editable: bool) -> egui::Response {
-    let text = ui.painter().layout_no_wrap(
-        label.into(),
-        FontId::proportional(13.0),
-        if editable { TEXT } else { MUTED },
-    );
-    let (bounds, mut response) = ui.allocate_exact_size(
-        vec2(50.0 + text.size().x, 22.0),
-        if editable {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    if response.clicked() {
-        *enabled = !*enabled;
-        response.mark_changed();
-    }
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, editable, *enabled, label)
-    });
-    let track = Rect::from_min_size(bounds.min, vec2(40.0, 22.0));
-    ui.painter().rect_filled(
-        track,
-        11,
-        if *enabled {
-            rgb(59, 123, 240)
-        } else {
-            rgb(60, 66, 80)
-        },
-    );
-    ui.painter().circle_filled(
-        track.left_center() + vec2(if *enabled { 29.0 } else { 11.0 }, 0.0),
-        8.0,
-        TEXT,
-    );
-    ui.painter().galley(
-        bounds.left_center() + vec2(50.0, -text.size().y / 2.0),
-        text,
-        TEXT,
-    );
-    response
+fn claimed(monitor: &MonitorSettings, source: DeviceId, input: u8) -> bool {
+    monitor
+        .bindings
+        .iter()
+        .any(|(&id, &port)| id != source && port == input)
 }
 
-fn input_control(
+fn source_choice(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
-    input: &mut u8,
-    options: &[u8],
-    computer: &str,
-    width: f32,
+    sources: &[crate::model::Source],
+    selected: &mut Option<DeviceId>,
+    excluded: Option<DeviceId>,
+    placeholder: &str,
 ) {
+    let label = sources
+        .iter()
+        .find(|source| Some(source.id) == *selected)
+        .map(|source| source.name.as_str())
+        .unwrap_or(placeholder);
     egui::ComboBox::from_id_salt(id)
-        .selected_text(port_name(*input))
-        .width(width)
+        .selected_text(label)
+        .width(155.0)
         .show_ui(ui, |ui| {
-            for &value in options {
-                ui.selectable_value(input, value, port_name(value))
-                    .on_hover_text(input_name(value));
+            ui.selectable_value(selected, None, placeholder);
+            for source in sources.iter().filter(|source| Some(source.id) != excluded) {
+                ui.selectable_value(selected, Some(source.id), &source.name);
             }
-            ui.horizontal(|ui| {
-                ui.label("Input number");
-                ui.add(egui::DragValue::new(input).range(1..=255));
+        });
+}
+
+fn general_settings(app: &mut App, ui: &mut egui::Ui) {
+    surface().show(ui, |ui| {
+        ui.label(RichText::new("Application").strong());
+        ui.add_enabled(
+            !app.dry_run,
+            egui::Checkbox::new(&mut app.startup_draft, "Start at login"),
+        );
+        ui.checkbox(&mut app.draft.web_photos, "Download monitor photos");
+        ui.checkbox(
+            &mut app.draft.restore_layout,
+            "Restore this computer’s saved arrangement when its displays return",
+        );
+    });
+    surface().show(ui, |ui| {
+        ui.label(RichText::new("USB switch").strong());
+        ui.checkbox(
+            &mut app.draft.follow_usb,
+            "Switch displays when the learned USB devices move",
+        );
+        ui.horizontal(|ui| {
+            ui.label("When USB leaves");
+            source_choice(
+                ui,
+                "usb-device",
+                &app.draft.devices,
+                &mut app.draft.usb_destination,
+                app.draft.local,
+                "Choose a device",
+            );
+        });
+        if !app.draft.usb_ids.is_empty() {
+            ui.label(format!("{} USB device(s) learned", app.draft.usb_ids.len()));
+        }
+        if ui
+            .add_enabled(
+                !app.usb_learning && app.settings.follow_usb,
+                egui::Button::new("Learn USB switch again"),
+            )
+            .clicked()
+        {
+            app.learn_usb();
+        }
+    });
+}
+
+fn arrangement(app: &mut App, ui: &mut egui::Ui) {
+    heading(ui, "Arrangement");
+    let owner = app
+        .this_computer()
+        .map(|id| app.settings.label(id))
+        .unwrap_or("This computer");
+    ui.label(
+        RichText::new(format!(
+            "{owner} · Drag a display or enter its coordinates."
+        ))
+        .color(MUTED),
+    );
+    if let Some(error) = &app.desktop_error {
+        ui.label(RichText::new(error).color(AMBER));
+    }
+    if app.displays.is_empty() {
+        ui.label("No active system displays are available.");
+        return;
+    }
+    let can_apply = crate::model::layout_matches(&app.arrangement, &app.displays);
+    if app.displays.iter().any(|display| display.mirrored) {
+        ui.label(
+            RichText::new(
+                "Extend the desktop in system settings to move mirrored displays independently.",
+            )
+            .color(AMBER),
+        );
+    } else if !can_apply {
+        ui.label(
+            RichText::new(
+                "The connected displays changed. Load the current layout before applying.",
+            )
+            .color(AMBER),
+        );
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Load current layout").clicked() {
+            app.reload_arrangement();
+            app.scan(true, false);
+        }
+        let saved = app
+            .this_computer()
+            .is_some_and(|id| app.settings.layouts.contains_key(&id));
+        if ui
+            .add_enabled(saved, egui::Button::new("Load saved layout"))
+            .clicked()
+        {
+            app.load_saved_arrangement();
+        }
+        if ui
+            .add_enabled(can_apply && !app.busy, primary("Apply arrangement"))
+            .clicked()
+        {
+            app.preview_arrangement();
+        }
+    });
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let selected_id = ui.id().with("arrangement-selection");
+            let mut selected = ui
+                .data_mut(|data| data.get_temp::<String>(selected_id))
+                .filter(|id| app.arrangement.iter().any(|p| &p.id == id))
+                .or_else(|| app.arrangement.first().map(|p| p.id.clone()));
+            surface().show(ui, |ui| {
+                let (area, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 290.0), Sense::hover());
+                let scale = layout_scale(&app.displays, area.size());
+                let center = layout_center(&app.displays);
+                let origin = area.center() - center * scale;
+                let painter = ui.painter().with_clip_rect(area);
+                let mut moved = None;
+                for (index, position) in app.arrangement.iter_mut().enumerate() {
+                    let rect = Rect::from_min_size(
+                        origin + vec2(position.x as f32, position.y as f32) * scale,
+                        vec2(position.width as f32, position.height as f32) * scale,
+                    );
+                    let primary = position.x == 0 && position.y == 0;
+                    let response = ui.interact(
+                        rect.intersect(area),
+                        ui.id().with(&position.id),
+                        if primary || !can_apply {
+                            Sense::click()
+                        } else {
+                            Sense::click_and_drag()
+                        },
+                    );
+                    if response.clicked() || response.drag_started() {
+                        selected = Some(position.id.clone());
+                    }
+                    if response.dragged() {
+                        let delta = response.drag_delta() / scale;
+                        position.x = (position.x + delta.x.round() as i32).clamp(-20_000, 20_000);
+                        position.y = (position.y + delta.y.round() as i32).clamp(-20_000, 20_000);
+                    }
+                    if response.drag_stopped() {
+                        moved = Some(index);
+                    }
+                    let focused =
+                        selected.as_deref() == Some(position.id.as_str()) || response.has_focus();
+                    painter.rect(
+                        rect.shrink(1.0),
+                        4,
+                        if focused { BLUE } else { CONTROL },
+                        Stroke::new(1.0_f32, if focused { ACCENT } else { MUTED }),
+                        StrokeKind::Inside,
+                    );
+                    let name = display_name(app.screens.as_slice(), &app.displays, &position.id);
+                    let name = if rect.width() >= 110.0 {
+                        name
+                    } else {
+                        (index + 1).to_string()
+                    };
+                    painter.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        name,
+                        FontId::proportional(13.0),
+                        TEXT,
+                    );
+                }
+                if let Some(index) = moved {
+                    snap(&mut app.arrangement, index, (14.0 / scale) as i32);
+                }
             });
+            ui.data_mut(|data| {
+                if let Some(id) = &selected {
+                    data.insert_temp(selected_id, id.clone());
+                }
+            });
+            if let Some(id) = selected {
+                ui.horizontal_wrapped(|ui| {
+                    egui::ComboBox::from_id_salt("coordinate-display")
+                        .selected_text(display_name(&app.screens, &app.displays, &id))
+                        .show_ui(ui, |ui| {
+                            for position in &app.arrangement {
+                                if ui
+                                    .selectable_label(
+                                        position.id == id,
+                                        display_name(&app.screens, &app.displays, &position.id),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.data_mut(|data| {
+                                        data.insert_temp(selected_id, position.id.clone())
+                                    });
+                                }
+                            }
+                        });
+                    if let Some(position) = app
+                        .arrangement
+                        .iter_mut()
+                        .find(|position| position.id == id)
+                    {
+                        let original = position.x == 0 && position.y == 0;
+                        ui.add_enabled(
+                            !original && can_apply,
+                            egui::DragValue::new(&mut position.x)
+                                .range(-20_000..=20_000)
+                                .prefix("X "),
+                        );
+                        ui.add_enabled(
+                            !original && can_apply,
+                            egui::DragValue::new(&mut position.y)
+                                .range(-20_000..=20_000)
+                                .prefix("Y "),
+                        );
+                        if ui
+                            .add_enabled(!original && can_apply, egui::Button::new("Make primary"))
+                            .clicked()
+                        {
+                            let (x, y) = (position.x, position.y);
+                            for other in &mut app.arrangement {
+                                other.x -= x;
+                                other.y -= y;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+}
+
+fn display_name(screens: &[Screen], displays: &[crate::model::DesktopDisplay], id: &str) -> String {
+    screens
+        .iter()
+        .find(|screen| screen.monitor.desktop_id == id)
+        .map(|screen| screen.monitor.name.clone())
+        .or_else(|| {
+            displays
+                .iter()
+                .find(|display| display.position.id == id)
+                .map(|display| display.name.clone())
         })
-        .response
-        .on_hover_text(format!("Input for {computer}"));
+        .unwrap_or_else(|| "Display".into())
+}
+
+fn layout_center(displays: &[crate::model::DesktopDisplay]) -> Vec2 {
+    let (min, max) = layout_bounds(displays);
+    (min + max) / 2.0
+}
+
+fn layout_scale(displays: &[crate::model::DesktopDisplay], size: Vec2) -> f32 {
+    let (min, max) = layout_bounds(displays);
+    let view = (max - min).max(vec2(1.0, 1.0));
+    ((size.x - 50.0).max(1.0) / view.x).min((size.y - 50.0).max(1.0) / view.y)
+}
+
+fn layout_bounds(displays: &[crate::model::DesktopDisplay]) -> (Vec2, Vec2) {
+    displays
+        .iter()
+        .fold((Vec2::ZERO, Vec2::ZERO), |(min, max), display| {
+            let p = &display.position;
+            let origin = vec2(p.x as f32, p.y as f32);
+            (
+                min.min(origin),
+                max.max(origin + vec2(p.width as f32, p.height as f32)),
+            )
+        })
+}
+
+fn snap(positions: &mut [Placement], index: usize, distance: i32) {
+    let current = &positions[index];
+    let mut best = None;
+    for (other_index, other) in positions.iter().enumerate() {
+        if other_index == index {
+            continue;
+        }
+        let max_x = other.x + other.width as i32;
+        let max_y = other.y + other.height as i32;
+        let w = current.width as i32;
+        let h = current.height as i32;
+        for candidate in [
+            (other.x - w, current.y.clamp(other.y - h + 1, max_y - 1)),
+            (max_x, current.y.clamp(other.y - h + 1, max_y - 1)),
+            (current.x.clamp(other.x - w + 1, max_x - 1), other.y - h),
+            (current.x.clamp(other.x - w + 1, max_x - 1), max_y),
+        ] {
+            let gap = (candidate.0 - current.x).abs() + (candidate.1 - current.y).abs();
+            if gap <= distance && best.is_none_or(|(_, closest)| gap < closest) {
+                best = Some((candidate, gap));
+            }
+        }
+    }
+    if let Some(((x, y), _)) = best {
+        positions[index].x = x;
+        positions[index].y = y;
+    }
 }
 
 fn confirm_test(app: &mut App, ctx: &egui::Context) {
-    let Some(id) = app.confirm_test.clone() else {
+    let Some((id, away)) = app.confirm_test.clone() else {
         return;
     };
-    egui::Modal::new(egui::Id::new("return-test")).show(ctx, |ui| {
+    let response = egui::Modal::new(egui::Id::new("return-test")).show(ctx, |ui| {
         ui.set_max_width(380.0);
-        ui.heading("Test one monitor");
-        ui.label("This sends the selected monitor to the other input and tries to bring it back.");
-        ui.label("If the screen stays black, use the monitor’s own Input Source menu to return.");
+        ui.heading("Test one display");
+        ui.label(format!(
+            "The display will switch to {} and then try to switch back.",
+            app.settings.label(away)
+        ));
+        ui.label("If the screen stays black, use its Input Source menu to return.");
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!app.busy, egui::Button::new("Switch and test"))
+                .add_enabled(!app.busy, primary("Switch and test"))
                 .clicked()
             {
                 app.confirm_test = None;
-                app.start_test(id);
+                app.start_test(id, away);
             }
             if ui.button("Cancel").clicked() {
                 app.confirm_test = None;
             }
         });
     });
+    if response.should_close() {
+        app.confirm_test = None;
+    }
+}
+
+fn confirm_arrangement(app: &mut App, ctx: &egui::Context) {
+    let Some(deadline) = app
+        .layout_preview
+        .as_ref()
+        .and_then(|preview| preview.deadline)
+    else {
+        return;
+    };
+    let seconds = deadline.saturating_duration_since(Instant::now()).as_secs() + 1;
+    let response = egui::Modal::new(egui::Id::new("layout-confirmation")).show(ctx, |ui| {
+        ui.heading("Keep this arrangement?");
+        ui.label(format!("The previous layout returns in {seconds} seconds."));
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!app.busy, primary("Keep arrangement"))
+                .clicked()
+            {
+                app.finish_arrangement(true);
+            }
+            if ui
+                .add_enabled(!app.busy, egui::Button::new("Revert"))
+                .clicked()
+            {
+                app.finish_arrangement(false);
+            }
+        });
+    });
+    if response.should_close() {
+        app.finish_arrangement(false);
+    }
+    ctx.request_repaint_after(Duration::from_secs(1));
 }

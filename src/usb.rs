@@ -1,7 +1,4 @@
-use crate::{
-    model::Computer,
-    platform::{self, UsbDevices},
-};
+use crate::platform::{self, UsbDevices};
 use std::{
     sync::mpsc::{self, Receiver, Sender},
     thread,
@@ -37,7 +34,7 @@ pub struct UsbSwitch {
 pub enum Activity {
     Learned(Vec<String>),
     TimedOut,
-    Moved { side: Computer, arrived: bool },
+    Moved { arrived: bool },
 }
 
 impl UsbSwitch {
@@ -63,7 +60,6 @@ impl UsbSwitch {
         now: Instant,
         devices: UsbDevices,
         ids: &[String],
-        home: Computer,
     ) -> Option<Activity> {
         if self.learning {
             return self.learn_from(now, devices);
@@ -90,10 +86,7 @@ impl UsbSwitch {
         }
         self.present = Some(here);
         self.changed_at = None;
-        Some(Activity::Moved {
-            side: if here { home } else { home.other() },
-            arrived: here,
-        })
+        Some(Activity::Moved { arrived: here })
     }
 
     fn learn_from(&mut self, now: Instant, devices: UsbDevices) -> Option<Activity> {
@@ -135,31 +128,16 @@ mod tests {
         let connected = UsbDevices::from(["switch".to_string()]);
         let ids = vec!["switch".into()];
         let mut state = UsbSwitch::default();
+        assert!(state.sample(now, connected.clone(), &ids).is_none());
         assert!(state
-            .sample(now, connected.clone(), &ids, Computer::Pc)
-            .is_none());
-        assert!(state
-            .sample(
-                now + Duration::from_secs(1),
-                UsbDevices::new(),
-                &ids,
-                Computer::Pc
-            )
+            .sample(now + Duration::from_secs(1), UsbDevices::new(), &ids)
             .is_none());
         assert!(matches!(
-            state.sample(
-                now + Duration::from_secs(2),
-                UsbDevices::new(),
-                &ids,
-                Computer::Pc
-            ),
-            Some(Activity::Moved {
-                side: Computer::Laptop,
-                arrived: false
-            })
+            state.sample(now + Duration::from_secs(2), UsbDevices::new(), &ids),
+            Some(Activity::Moved { arrived: false })
         ));
         assert!(state
-            .sample(now + Duration::from_secs(30), connected, &ids, Computer::Pc)
+            .sample(now + Duration::from_secs(30), connected, &ids)
             .is_none());
     }
 }

@@ -1,4 +1,4 @@
-use crate::model::{Computer, MonitorSettings};
+use crate::model::{Computer, DeviceId, MonitorSettings, Placement, Source};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -10,9 +10,18 @@ use std::{
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
-    pub laptop_name: String,
-    pub pc_name: String,
-    pub this_computer: Option<Computer>,
+    pub devices: Vec<Source>,
+    pub local: Option<DeviceId>,
+    pub shortcuts: [Option<DeviceId>; 2],
+    pub usb_destination: Option<DeviceId>,
+    pub layouts: BTreeMap<DeviceId, Vec<Placement>>,
+    pub restore_layout: bool,
+    #[serde(skip_serializing)]
+    laptop_name: Option<String>,
+    #[serde(skip_serializing)]
+    pc_name: Option<String>,
+    #[serde(skip_serializing)]
+    this_computer: Option<Computer>,
     pub web_photos: bool,
     pub monitors: BTreeMap<String, MonitorSettings>,
     pub follow_usb: bool,
@@ -22,8 +31,14 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            laptop_name: "Laptop (DisplayPort)".into(),
-            pc_name: "PC (HDMI)".into(),
+            devices: Vec::new(),
+            local: None,
+            shortcuts: [None; 2],
+            usb_destination: None,
+            layouts: BTreeMap::new(),
+            restore_layout: false,
+            laptop_name: None,
+            pc_name: None,
             this_computer: None,
             web_photos: true,
             monitors: BTreeMap::new(),
@@ -34,10 +49,61 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn label(&self, side: Computer) -> &str {
-        match side {
-            Computer::Laptop => &self.laptop_name,
-            Computer::Pc => &self.pc_name,
+    pub fn label(&self, id: DeviceId) -> &str {
+        self.devices
+            .iter()
+            .find(|source| source.id == id)
+            .map(|source| source.name.as_str())
+            .unwrap_or("Unknown device")
+    }
+
+    pub fn add_device(&mut self, name: String) -> DeviceId {
+        let id = (3..)
+            .map(DeviceId)
+            .find(|id| !self.devices.iter().any(|source| source.id == *id))
+            .expect("at least one device ID is available");
+        self.devices.push(Source { id, name });
+        id
+    }
+
+    pub fn upgrade(&mut self, host: &str, suggested_legacy: Computer) {
+        let legacy = self.laptop_name.is_some()
+            || self.pc_name.is_some()
+            || self.this_computer.is_some()
+            || self
+                .monitors
+                .values()
+                .any(|screen| screen.laptop.is_some() || screen.pc.is_some());
+        if self.devices.is_empty() && legacy {
+            self.devices = vec![
+                Source {
+                    id: Computer::Laptop.device(),
+                    name: self
+                        .laptop_name
+                        .take()
+                        .filter(|name| name != "Laptop (DisplayPort)")
+                        .unwrap_or_else(|| "Laptop".into()),
+                },
+                Source {
+                    id: Computer::Pc.device(),
+                    name: self
+                        .pc_name
+                        .take()
+                        .filter(|name| name != "PC (HDMI)")
+                        .unwrap_or_else(|| "PC".into()),
+                },
+            ];
+            let local = self.this_computer.take().unwrap_or(suggested_legacy);
+            self.local = Some(local.device());
+            self.usb_destination = Some(local.other().device());
+            self.shortcuts = [Some(Computer::Laptop.device()), Some(Computer::Pc.device())];
+        }
+        if self.devices.is_empty() {
+            self.local = Some(self.add_device(host.to_owned()));
+            self.shortcuts[0] = self.local;
+        }
+        for monitor in self.monitors.values_mut() {
+            monitor.migrate();
         }
     }
 
@@ -122,10 +188,10 @@ fn import_legacy(bytes: &[u8], host: &str) -> Result<Settings, String> {
     let legacy: LegacySettings = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
     let mut settings = Settings::default();
     if let Some(name) = legacy.laptop_name {
-        settings.laptop_name = name;
+        settings.laptop_name = Some(name);
     }
     if let Some(name) = legacy.pc_name {
-        settings.pc_name = name;
+        settings.pc_name = Some(name);
     }
     settings.web_photos = legacy.web_photos.unwrap_or(settings.web_photos);
     for monitor in legacy
@@ -138,14 +204,15 @@ fn import_legacy(bytes: &[u8], host: &str) -> Result<Settings, String> {
             MonitorSettings {
                 name: monitor.name,
                 serial: monitor.serial.unwrap_or_default(),
-                laptop: monitor.laptop_input,
-                pc: monitor.pc_input,
+                laptop: Some(monitor.laptop_input),
+                pc: Some(monitor.pc_input),
                 inputs: monitor.inputs,
                 can_return: match monitor.can_return.as_deref() {
                     Some("yes") => Some(true),
                     Some("no") => Some(false),
                     _ => None,
                 },
+                ..MonitorSettings::default()
             },
         );
     }
@@ -175,7 +242,11 @@ mod tests {
         bytes.extend(input);
         let mut settings = import_legacy(&bytes, "DESK").unwrap();
         assert_eq!(settings.monitors.len(), 1);
-        assert_eq!(settings.monitors["SCREEN"].laptop, 27);
+        settings.upgrade("DESK", Computer::Pc);
+        assert_eq!(
+            settings.monitors["SCREEN"].input(Computer::Laptop.device()),
+            Some(27)
+        );
         assert_eq!(settings.monitors["SCREEN"].can_return, Some(true));
         assert!(settings.follow_usb);
 
@@ -185,5 +256,34 @@ mod tests {
         settings.follow_usb = false;
         settings.save(&path).unwrap();
         assert!(!Settings::load(&path, None).unwrap().follow_usb);
+    }
+
+    #[test]
+    fn saves_independent_bindings_for_more_than_two_devices_and_displays() {
+        let mut settings = Settings::default();
+        settings.upgrade("Desktop", Computer::Pc);
+        let desktop = settings.local.unwrap();
+        let laptop = settings.add_device("Laptop".into());
+        let console = settings.add_device("Console".into());
+        for index in 0..4 {
+            let mut monitor = MonitorSettings {
+                name: format!("Display {index}"),
+                ..MonitorSettings::default()
+            };
+            monitor.bindings.insert(desktop, 15);
+            monitor
+                .bindings
+                .insert(if index % 2 == 0 { laptop } else { console }, 17);
+            settings.monitors.insert(index.to_string(), monitor);
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        settings.save(&path).unwrap();
+        let saved = Settings::load(&path, None).unwrap();
+        assert_eq!(saved.devices.len(), 3);
+        assert_eq!(saved.monitors.len(), 4);
+        assert_eq!(saved.monitors["0"].input(console), None);
+        assert_eq!(saved.monitors["3"].input(laptop), None);
+        assert_eq!(saved.monitors["3"].input(console), Some(17));
     }
 }

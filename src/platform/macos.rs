@@ -1,5 +1,6 @@
 use super::{Device, Devices, UsbDevices};
-use crate::model::Monitor;
+use crate::model::{layout_matches, validate_layout, Computer, DesktopDisplay, Monitor, Placement};
+use core_graphics::display::CGDisplay;
 use ddc::{Ddc, DdcHost};
 use ddc_macos::Monitor as DdcMonitor;
 use plist::{Dictionary, Value};
@@ -57,13 +58,13 @@ pub fn monitors(_: bool) -> Result<Devices, String> {
         *counts.entry(key.clone()).or_insert(0) += 1;
         let monitor = Monitor {
             id: format!("MAC-{key}-{}", display.id),
+            desktop_id: display_id(display),
             model: name.clone(),
             name,
             serial,
             x: display.bounds().origin.x as i32,
             current: Err("Input has not been read".into()),
             inputs: Vec::new(),
-            connection: None,
         };
         candidates.push((key, MacMonitor { device, monitor }));
     }
@@ -76,6 +77,101 @@ pub fn monitors(_: bool) -> Result<Devices, String> {
             Box::new(device) as Box<dyn Device>
         })
         .collect())
+}
+
+fn display_id(display: CGDisplay) -> String {
+    let serial = display.serial_number();
+    if serial == 0 {
+        format!("MAC-OS-{}", display.id)
+    } else {
+        format!(
+            "MAC-OS-{:04X}-{:04X}-{serial}",
+            display.vendor_number(),
+            display.model_number()
+        )
+    }
+}
+
+fn current_displays() -> Result<Vec<(CGDisplay, DesktopDisplay)>, String> {
+    let ids =
+        CGDisplay::active_displays().map_err(|error| format!("Quartz display error {error}"))?;
+    Ok(ids
+        .into_iter()
+        .map(|id| {
+            let display = CGDisplay::new(id);
+            let bounds = display.bounds();
+            let summary = DesktopDisplay {
+                position: Placement {
+                    id: display_id(display),
+                    x: bounds.origin.x as i32,
+                    y: bounds.origin.y as i32,
+                    width: bounds.size.width as u32,
+                    height: bounds.size.height as u32,
+                },
+                name: if display.is_builtin() {
+                    "Built-in display".into()
+                } else {
+                    format!("Display {id}")
+                },
+                primary: display.is_main(),
+                mirrored: display.is_in_mirror_set(),
+            };
+            (display, summary)
+        })
+        .collect())
+}
+
+pub fn desktop_displays() -> Result<Vec<DesktopDisplay>, String> {
+    Ok(current_displays()?
+        .into_iter()
+        .map(|(_, display)| display)
+        .collect())
+}
+
+pub fn apply_positions(layout: &[Placement], persist: bool) -> Result<(), String> {
+    use core_graphics::display::CGConfigureOption;
+    validate_layout(layout)?;
+    let entries = current_displays()?;
+    let summaries: Vec<_> = entries.iter().map(|(_, display)| display.clone()).collect();
+    if !layout_matches(layout, &summaries) {
+        return Err(
+            "The active macOS displays have changed or are mirrored. Reload the arrangement."
+                .into(),
+        );
+    }
+    let main = CGDisplay::main();
+    let quartz_error = |error| format!("Quartz display configuration error {error}");
+    let config = main.begin_configuration().map_err(quartz_error)?;
+    for (display, summary) in entries {
+        let p = layout
+            .iter()
+            .find(|p| p.id == summary.position.id)
+            .expect("layout was matched");
+        if let Err(error) = display.configure_display_origin(&config, p.x, p.y) {
+            let _ = main.cancel_configuration(&config);
+            return Err(quartz_error(error));
+        }
+    }
+    main.complete_configuration(
+        &config,
+        if persist {
+            CGConfigureOption::ConfigurePermanently
+        } else {
+            CGConfigureOption::ConfigureForSession
+        },
+    )
+    .map_err(quartz_error)
+}
+
+pub fn suggested_legacy() -> Computer {
+    let battery = Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-c", "AppleSmartBattery"])
+        .output();
+    if battery.is_ok_and(|output| output.status.success() && !output.stdout.is_empty()) {
+        Computer::Laptop
+    } else {
+        Computer::Pc
+    }
 }
 
 pub fn usb_devices() -> Result<UsbDevices, String> {

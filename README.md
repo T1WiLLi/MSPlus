@@ -9,11 +9,15 @@ Download the package for your computer from [Releases](https://github.com/T1WiLL
 - **Windows x64** — put `MSPlus-windows-x64.exe` where you want to keep it and open it. The executable is portable.
 - **macOS 11 or later** — open `MSPlus-macos-universal.dmg` and drag MSPlus into Applications. The universal build supports Intel and Apple Silicon. macOS can block downloaded builds that lack Developer ID signing and notarization.
 
-Open **Settings** to select the inputs and identify this computer. Common values are 15 and 16 for DisplayPort, 17 and 18 for HDMI, and 27 for USB-C. Set the values your monitor reports, since they can vary by model and connection. The **Re-detect inputs** button rebuilds the visible monitors’ mappings.
+Add sources in **Settings > Devices** and identify this computer. With the external displays showing this computer, choose **Auto-configure** on the desk. It matches displays reported by the system with the active DDC/CI input read from each display. It updates the local device’s binding and clears any conflicting binding on the same port. **Refresh** only detects the current state.
 
-Click a monitor to switch it individually. Click a computer to switch all reachable monitors. Windows uses **Ctrl + Left Alt + 1/2** and macOS uses **Control + Option + 1/2**. Closing the window sends MSPlus to the tray or menu bar when available. Choose **Exit** there to quit.
+In **Settings > Display bindings**, pick a monitor and choose a port or leave a device unbound. Each display can have a different set of devices and input numbers. Typical values are 15 and 16 for DisplayPort, 17 and 18 for HDMI, and 27 for USB-C. Check the monitor’s own menu and reported input, since numbering can vary.
 
-To follow a USB switch, open **Settings**, choose **Learn USB switch**, and press its physical button once the app prompts you. Repeat on both computers and set **This computer is** on each. Start at login is optional.
+Use a display’s source menu to switch it individually, or choose a device under **Switch all bound displays**. In **Settings > Devices**, assign either shortcut to any device. Windows uses **Ctrl + Left Alt + 1/2** and macOS uses **Control + Option + 1/2**. Closing the window sends MSPlus to the tray or menu bar when available. Choose **Exit** there to quit.
+
+Open **Arrangement** to see the desktop positions reported by Windows or macOS, including any built-in display. Drag a display or enter coordinates, then choose **Apply arrangement**. You have 15 seconds to keep the change. The app can restore the saved arrangement for this computer when the same displays return if you enable that option in **Settings > General**. Run MSPlus on each computer to manage its own arrangement.
+
+To follow a USB switch, select what should happen when the USB devices leave in **Settings > General**, enable USB following, and save. Press the physical button when prompted to learn the switch. Repeat on the other computer and set **This computer** on each installation. Start at login is optional.
 
 If a monitor does not answer, enable DDC/CI in its on-screen menu and refresh. Docks, adapters, and some ports can block DDC/CI. **Test return** checks whether a monitor can be switched back from the other input. If a screen goes black, use the monitor’s own **Input Source** menu to return.
 
